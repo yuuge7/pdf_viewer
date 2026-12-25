@@ -48,11 +48,15 @@ class _ReflowViewState extends State<ReflowView> {
       _pages = null;
       _error = null;
     });
+    // The document may be swapped for another while this one is being read,
+    // and the older reading can be the later to finish.
+    final File file = widget.file;
+    bool current() => mounted && widget.file.path == file.path;
     try {
-      final List<PdfTextPage> pages = await PdfTools.extractText(widget.file);
-      if (mounted) setState(() => _pages = pages);
+      final List<PdfTextPage> pages = await PdfTools.extractText(file);
+      if (current()) setState(() => _pages = pages);
     } catch (e) {
-      if (mounted) setState(() => _error = 'Could not read the text: $e');
+      if (current()) setState(() => _error = 'Could not read the text: $e');
     }
   }
 

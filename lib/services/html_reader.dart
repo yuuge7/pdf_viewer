@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'flow_document.dart';
+import 'legacy_text.dart';
 
 /// Reads HTML into a [FlowDocument].
 ///
@@ -88,6 +89,17 @@ class _Parser {
   /// does not close a row of the outer one.
   static const Set<String> _scopes = {'table', 'ul', 'ol', 'dl', 'html'};
 
+  /// The parts of a table, whose end tags may end what is open inside them.
+  /// A stray `</p>` in a cell, on the other hand, does not end a paragraph
+  /// the table happens to be in.
+  static const Set<String> _tableParts = {
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'body', 'html', //
+  };
+
+  /// Deeper than any page is nested on purpose. What goes past it is read as
+  /// if it were at this depth, rather than run out of stack.
+  static const int _maxDepth = 400;
+
   _Node parse() {
     final _Node root = _Node('html');
     final List<_Node> open = [root];
@@ -96,6 +108,10 @@ class _Parser {
       for (int i = open.length - 1; i > 0; i--) {
         if (open[i].tag == tag) {
           open.removeRange(i, open.length);
+          return;
+        }
+        if (!_tableParts.contains(tag) &&
+            const {'td', 'th', 'table'}.contains(open[i].tag)) {
           return;
         }
       }
@@ -109,9 +125,8 @@ class _Parser {
       for (int i = open.length - 1; i > 0; i--) {
         final String current = open[i].tag;
         if (closing.contains(current)) {
+          // And on up: a new row closes the cell left open, then the row.
           open.removeRange(i, open.length);
-          // A cell closes its predecessor and nothing further up.
-          if (current != 'p') return;
           continue;
         }
         if (_scopes.contains(current) || current == 'td' || current == 'th') {
@@ -169,14 +184,21 @@ class _Parser {
       open.last.children.add(node);
       if (tag == 'script' || tag == 'style' || tag == 'textarea' || tag == 'title') {
         // Raw text up to the matching close.
-        final int end = source.toLowerCase().indexOf('</$tag', _at);
+        final int end =
+            RegExp(
+              '</$tag',
+              caseSensitive: false,
+            ).allMatches(source, _at).firstOrNull?.start ??
+            -1;
         final String raw = source.substring(_at, end < 0 ? source.length : end);
         node.children.add(_Node.text(raw));
         final int gt = end < 0 ? -1 : source.indexOf('>', end);
         _at = gt < 0 ? source.length : gt + 1;
         continue;
       }
-      if (!_void.contains(tag) && !selfClosed) open.add(node);
+      if (!_void.contains(tag) && !selfClosed && open.length < _maxDepth) {
+        open.add(node);
+      }
     }
     return root;
   }
@@ -232,21 +254,72 @@ class _Parser {
   }
 
   static const Map<String, int> _entities = {
-    'amp': 0x26, 'lt': 0x3C, 'gt': 0x3E, 'quot': 0x22, 'apos': 0x27, //
-    'nbsp': 0xA0, 'copy': 0xA9, 'reg': 0xAE, 'trade': 0x2122, 'deg': 0xB0,
-    'euro': 0x20AC, 'pound': 0xA3, 'yen': 0xA5, 'cent': 0xA2, 'sect': 0xA7,
-    'para': 0xB6, 'middot': 0xB7, 'bull': 0x2022, 'hellip': 0x2026,
-    'ndash': 0x2013, 'mdash': 0x2014, 'lsquo': 0x2018, 'rsquo': 0x2019,
-    'ldquo': 0x201C, 'rdquo': 0x201D, 'laquo': 0xAB, 'raquo': 0xBB,
-    'times': 0xD7, 'divide': 0xF7, 'plusmn': 0xB1, 'frac12': 0xBD,
-    'larr': 0x2190, 'rarr': 0x2192, 'uarr': 0x2191, 'darr': 0x2193,
-    'shy': 0xAD, 'ensp': 0x2002, 'emsp': 0x2003, 'thinsp': 0x2009,
+    'quot': 0x22, 'amp': 0x26, 'apos': 0x27, 'lt': 0x3C, 'gt': 0x3E, //
+    'nbsp': 0xA0, 'iexcl': 0xA1, 'cent': 0xA2, 'pound': 0xA3, 'curren': 0xA4,
+    'yen': 0xA5, 'brvbar': 0xA6, 'sect': 0xA7, 'uml': 0xA8, 'copy': 0xA9,
+    'ordf': 0xAA, 'laquo': 0xAB, 'not': 0xAC, 'shy': 0xAD, 'reg': 0xAE,
+    'macr': 0xAF, 'deg': 0xB0, 'plusmn': 0xB1, 'sup2': 0xB2, 'sup3': 0xB3,
+    'acute': 0xB4, 'micro': 0xB5, 'para': 0xB6, 'middot': 0xB7, 'cedil': 0xB8,
+    'sup1': 0xB9, 'ordm': 0xBA, 'raquo': 0xBB, 'frac14': 0xBC, 'frac12': 0xBD,
+    'frac34': 0xBE, 'iquest': 0xBF, 'Agrave': 0xC0, 'Aacute': 0xC1,
+    'Acirc': 0xC2, 'Atilde': 0xC3, 'Auml': 0xC4, 'Aring': 0xC5, 'AElig': 0xC6,
+    'Ccedil': 0xC7, 'Egrave': 0xC8, 'Eacute': 0xC9, 'Ecirc': 0xCA,
+    'Euml': 0xCB, 'Igrave': 0xCC, 'Iacute': 0xCD, 'Icirc': 0xCE, 'Iuml': 0xCF,
+    'ETH': 0xD0, 'Ntilde': 0xD1, 'Ograve': 0xD2, 'Oacute': 0xD3,
+    'Ocirc': 0xD4, 'Otilde': 0xD5, 'Ouml': 0xD6, 'times': 0xD7,
+    'Oslash': 0xD8, 'Ugrave': 0xD9, 'Uacute': 0xDA, 'Ucirc': 0xDB,
+    'Uuml': 0xDC, 'Yacute': 0xDD, 'THORN': 0xDE, 'szlig': 0xDF,
+    'agrave': 0xE0, 'aacute': 0xE1, 'acirc': 0xE2, 'atilde': 0xE3,
+    'auml': 0xE4, 'aring': 0xE5, 'aelig': 0xE6, 'ccedil': 0xE7,
+    'egrave': 0xE8, 'eacute': 0xE9, 'ecirc': 0xEA, 'euml': 0xEB,
+    'igrave': 0xEC, 'iacute': 0xED, 'icirc': 0xEE, 'iuml': 0xEF, 'eth': 0xF0,
+    'ntilde': 0xF1, 'ograve': 0xF2, 'oacute': 0xF3, 'ocirc': 0xF4,
+    'otilde': 0xF5, 'ouml': 0xF6, 'divide': 0xF7, 'oslash': 0xF8,
+    'ugrave': 0xF9, 'uacute': 0xFA, 'ucirc': 0xFB, 'uuml': 0xFC,
+    'yacute': 0xFD, 'thorn': 0xFE, 'yuml': 0xFF, 'OElig': 0x152,
+    'oelig': 0x153, 'Scaron': 0x160, 'scaron': 0x161, 'Yuml': 0x178,
+    'fnof': 0x192, 'circ': 0x2C6, 'tilde': 0x2DC, 'Alpha': 0x391,
+    'Beta': 0x392, 'Gamma': 0x393, 'Delta': 0x394, 'Epsilon': 0x395,
+    'Zeta': 0x396, 'Eta': 0x397, 'Theta': 0x398, 'Iota': 0x399,
+    'Kappa': 0x39A, 'Lambda': 0x39B, 'Mu': 0x39C, 'Nu': 0x39D, 'Xi': 0x39E,
+    'Omicron': 0x39F, 'Pi': 0x3A0, 'Rho': 0x3A1, 'Sigma': 0x3A3, 'Tau': 0x3A4,
+    'Upsilon': 0x3A5, 'Phi': 0x3A6, 'Chi': 0x3A7, 'Psi': 0x3A8,
+    'Omega': 0x3A9, 'alpha': 0x3B1, 'beta': 0x3B2, 'gamma': 0x3B3,
+    'delta': 0x3B4, 'epsilon': 0x3B5, 'zeta': 0x3B6, 'eta': 0x3B7,
+    'theta': 0x3B8, 'iota': 0x3B9, 'kappa': 0x3BA, 'lambda': 0x3BB,
+    'mu': 0x3BC, 'nu': 0x3BD, 'xi': 0x3BE, 'omicron': 0x3BF, 'pi': 0x3C0,
+    'rho': 0x3C1, 'sigmaf': 0x3C2, 'sigma': 0x3C3, 'tau': 0x3C4,
+    'upsilon': 0x3C5, 'phi': 0x3C6, 'chi': 0x3C7, 'psi': 0x3C8,
+    'omega': 0x3C9, 'thetasym': 0x3D1, 'upsih': 0x3D2, 'piv': 0x3D6,
+    'ensp': 0x2002, 'emsp': 0x2003, 'thinsp': 0x2009, 'zwnj': 0x200C,
+    'zwj': 0x200D, 'lrm': 0x200E, 'rlm': 0x200F, 'ndash': 0x2013,
+    'mdash': 0x2014, 'lsquo': 0x2018, 'rsquo': 0x2019, 'sbquo': 0x201A,
+    'ldquo': 0x201C, 'rdquo': 0x201D, 'bdquo': 0x201E, 'dagger': 0x2020,
+    'Dagger': 0x2021, 'bull': 0x2022, 'hellip': 0x2026, 'permil': 0x2030,
+    'prime': 0x2032, 'Prime': 0x2033, 'lsaquo': 0x2039, 'rsaquo': 0x203A,
+    'oline': 0x203E, 'frasl': 0x2044, 'euro': 0x20AC, 'image': 0x2111,
+    'weierp': 0x2118, 'real': 0x211C, 'trade': 0x2122, 'alefsym': 0x2135,
+    'larr': 0x2190, 'uarr': 0x2191, 'rarr': 0x2192, 'darr': 0x2193,
+    'harr': 0x2194, 'crarr': 0x21B5, 'lArr': 0x21D0, 'uArr': 0x21D1,
+    'rArr': 0x21D2, 'dArr': 0x21D3, 'hArr': 0x21D4, 'forall': 0x2200,
+    'part': 0x2202, 'exist': 0x2203, 'empty': 0x2205, 'nabla': 0x2207,
+    'isin': 0x2208, 'notin': 0x2209, 'ni': 0x220B, 'prod': 0x220F,
+    'sum': 0x2211, 'minus': 0x2212, 'lowast': 0x2217, 'radic': 0x221A,
+    'prop': 0x221D, 'infin': 0x221E, 'ang': 0x2220, 'and': 0x2227,
+    'or': 0x2228, 'cap': 0x2229, 'cup': 0x222A, 'int': 0x222B,
+    'there4': 0x2234, 'sim': 0x223C, 'cong': 0x2245, 'asymp': 0x2248,
+    'ne': 0x2260, 'equiv': 0x2261, 'le': 0x2264, 'ge': 0x2265, 'sub': 0x2282,
+    'sup': 0x2283, 'nsub': 0x2284, 'sube': 0x2286, 'supe': 0x2287,
+    'oplus': 0x2295, 'otimes': 0x2297, 'perp': 0x22A5, 'sdot': 0x22C5,
+    'lceil': 0x2308, 'rceil': 0x2309, 'lfloor': 0x230A, 'rfloor': 0x230B,
+    'lang': 0x2329, 'rang': 0x232A, 'loz': 0x25CA, 'spades': 0x2660,
+    'clubs': 0x2663, 'hearts': 0x2665, 'diams': 0x2666,
   };
 
   static String _decode(String text) {
     if (!text.contains('&')) return text;
     return text.replaceAllMapped(
-      RegExp(r'&(#[xX][0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]*);?'),
+      RegExp(r'&(#[xX][0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]*)(;?)'),
       (m) {
         final String body = m.group(1)!;
         int? code;
@@ -256,8 +329,21 @@ class _Parser {
           code = int.tryParse(body.substring(1));
         } else {
           code = _entities[body];
+          // Only the oldest names count without their semicolon, and not
+          // before `=`: `?id=1&lang=en&copy=2` is an address, not symbols.
+          if (m.group(2)!.isEmpty &&
+              code != null &&
+              (code > 0xFF ||
+                  body == 'apos' ||
+                  text.startsWith('=', m.end))) {
+            return m.group(0)!;
+          }
         }
         if (code == null || code <= 0 || code > 0x10FFFF) return m.group(0)!;
+        // Half of a pair is no character, and nothing can be made of it.
+        if (code >= 0xD800 && code <= 0xDFFF) return '\uFFFD';
+        // `&#146;` is meant, and read by browsers, as Windows' apostrophe.
+        if (body.startsWith('#') && code <= 0xFF) code = fromCodePage(code, 1252);
         return String.fromCharCode(code);
       },
     );
@@ -482,10 +568,15 @@ class _Css {
       return null;
     }
     final RegExpMatch? rgb = RegExp(
-      r'^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)',
+      r'^rgba?\(\s*([\d.]+)(%?)[\s,]+([\d.]+)(%?)[\s,]+([\d.]+)(%?)',
     ).firstMatch(v);
     if (rgb != null) {
-      int part(int i) => int.parse(rgb.group(i)!).clamp(0, 255);
+      int part(int i) {
+        final double n = double.tryParse(rgb.group(i * 2 - 1)!) ?? 0;
+        final bool percent = rgb.group(i * 2)!.isNotEmpty;
+        return (percent ? n * 255 / 100 : n).clamp(0, 255).round();
+      }
+
       return (part(1) << 16) | (part(2) << 8) | part(3);
     }
     return _named[v];
@@ -760,12 +851,23 @@ class _Converter {
 
   FlowTable? _table(_Node table, _Text look) {
     final List<FlowRow> rows = [];
+    // For each column, how many more rows a cell from above reaches into.
+    final List<int> held = [];
     void collect(_Node node) {
       for (final _Node child in node.children) {
         if (child.tag == 'tr') {
           final List<FlowCell> cells = [];
+          int column = 0;
+          void skipHeld() {
+            while (column < held.length && held[column] > 0) {
+              held[column++]--;
+              cells.add(const FlowCell([FlowParagraph([FlowRun('')])]));
+            }
+          }
+
           for (final _Node cell in child.children) {
             if (cell.tag != 'td' && cell.tag != 'th') continue;
+            skipHeld();
             final Map<String, String> declarations = css.declarationsFor(cell);
             _Text cellLook = cell.tag == 'th'
                 ? look.copyWith(bold: true)
@@ -776,16 +878,30 @@ class _Converter {
                 _Css.color(declarations['background'] ?? '') ??
                 _Css.color(cell.attributes['bgcolor'] ?? '');
             final List<FlowBlock> blocks = blocksOf(cell, cellLook);
+            int count(String name, int most) =>
+                (int.tryParse(cell.attributes[name] ?? '') ?? 1).clamp(1, most);
+            final int span = count('colspan', 50);
+            final int down = count('rowspan', 1000);
+            for (int i = 0; i < span; i++, column++) {
+              if (column >= held.length) held.add(0);
+              held[column] = down - 1;
+            }
             cells.add(
               FlowCell(
                 blocks.isEmpty
                     ? [FlowParagraph([cellLook.run('')])]
                     : blocks,
-                span: (int.tryParse(cell.attributes['colspan'] ?? '') ?? 1)
-                    .clamp(1, 50),
+                span: span,
                 fill: fill,
               ),
             );
+          }
+          // A row may stop short of a cell reaching into it further right,
+          // which it uses up all the same.
+          final int last = held.lastIndexWhere((n) => n > 0);
+          for (; column <= last; column++) {
+            if (held[column] > 0) held[column]--;
+            cells.add(const FlowCell([FlowParagraph([FlowRun('')])]));
           }
           if (cells.isNotEmpty) rows.add(FlowRow(cells));
         } else if (const {'thead', 'tbody', 'tfoot'}.contains(child.tag)) {

@@ -8,6 +8,8 @@ import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
+import 'pictures.dart';
+
 /// How a captured page is cleaned up before it goes into the PDF.
 enum ScanFilter {
   /// The photo as taken, only cropped and straightened.
@@ -291,12 +293,12 @@ Uint8List? _renderInIsolate(
   int quarterTurns,
   int maxEdge,
 ) {
-  final img.Image? decoded = img.decodeImage(bytes);
+  final img.Image? decoded = decodePicture(bytes);
   if (decoded == null) return null;
   // Phone cameras record orientation in EXIF instead of rotating the pixels.
   // Everything downstream works in pixel space, so bake it in first or a
   // portrait capture is cropped as though it were landscape.
-  img.Image source = img.bakeOrientation(decoded);
+  img.Image source = img.bakeOrientation(onWhite(decoded));
 
   source = _warp(source, quad, maxEdge);
 
@@ -372,11 +374,11 @@ img.Image _warp(img.Image source, List<double> quad, int maxEdge) {
       final double u = x + 0.5;
       final double denominator = m[6] * u + m[7] * v + 1.0;
       if (denominator == 0) continue;
-      final double fx = (m[0] * u + m[1] * v + m[2]) / denominator;
-      final double fy = (m[3] * u + m[4] * v + m[5]) / denominator;
+      double fx = (m[0] * u + m[1] * v + m[2]) / denominator;
+      double fy = (m[3] * u + m[4] * v + m[5]) / denominator;
 
       final int outIndex = (y * outW + x) * 3;
-      if (fx < 0 || fy < 0 || fx > srcW - 1 || fy > srcH - 1) {
+      if (fx < 0 || fy < 0 || fx > srcW || fy > srcH) {
         // Outside the photo: white, which reads as page margin rather than as
         // the black a zeroed buffer would give.
         out[outIndex] = 255;
@@ -384,6 +386,10 @@ img.Image _warp(img.Image source, List<double> quad, int maxEdge) {
         out[outIndex + 2] = 255;
         continue;
       }
+      // A pixel's colour is that of its middle, half a pixel in from the
+      // corner the coordinates count from.
+      fx = (fx - 0.5).clamp(0, srcW - 1).toDouble();
+      fy = (fy - 0.5).clamp(0, srcH - 1).toDouble();
 
       // Bilinear, so a quad that magnifies part of the photo does not come out
       // visibly blocky.
@@ -642,9 +648,9 @@ void _adaptiveThreshold(Uint8List pixels, int width, int height) {
 /// it removes the surrounding desk, and the user adjusts the corners by hand
 /// when the shot was taken at a real angle.
 List<double>? _detectInIsolate(Uint8List bytes) {
-  final img.Image? decoded = img.decodeImage(bytes);
+  final img.Image? decoded = decodePicture(bytes);
   if (decoded == null) return null;
-  final img.Image baked = img.bakeOrientation(decoded);
+  final img.Image baked = img.bakeOrientation(onWhite(decoded));
 
   const int workingEdge = 320;
   final int longest = math.max(baked.width, baked.height);

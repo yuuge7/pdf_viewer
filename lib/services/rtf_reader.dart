@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'flow_document.dart';
+import 'legacy_text.dart';
 
 /// Reads a Rich Text (.rtf) file into a [FlowDocument].
 ///
@@ -36,6 +37,9 @@ class _State {
   /// How many characters after a `\u` are its fallback, to be dropped.
   int unicodeSkip = 1;
 
+  /// The font in use, which decides what the bytes above 0x7F mean.
+  int? font;
+
   _State copy() => _State()
     ..bold = bold
     ..italic = italic
@@ -45,7 +49,8 @@ class _State {
     ..size = size
     ..color = color
     ..skip = skip
-    ..unicodeSkip = unicodeSkip;
+    ..unicodeSkip = unicodeSkip
+    ..font = font;
 }
 
 class _Rtf {
@@ -66,13 +71,17 @@ class _Rtf {
     'atnauthor', 'pn', 'pntext', 'listtext',
   };
 
-  /// Windows-1252 where it differs from Latin-1.
-  static const List<int> _cp1252 = [
-    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, //
-    0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019,
-    0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A,
-    0x0153, 0x9D, 0x017E, 0x0178,
-  ];
+  /// The code page the document is in, and those of the fonts that say.
+  int _codePage = 1252;
+  final Map<int, int> _fontCodePages = {};
+
+  /// The font text is in until told otherwise, and again after `\plain`.
+  int? _defaultFont;
+
+  /// What an escaped byte stands for: Word writes `\'e3` for ă, and only
+  /// the font it is set in says that it is not ã.
+  int _decoded(int byte) =>
+      fromCodePage(byte, _fontCodePages[_state.font] ?? _codePage);
 
   final List<_State> _stack = [];
   _State _state = _State();
@@ -178,11 +187,13 @@ class _Rtf {
       final String ch = source[_at];
       if (ch == '{') {
         _flushText();
+        _pendingSkip = 0; // A fallback does not reach past its group.
         _stack.add(_state);
         _state = _state.copy();
         _at++;
       } else if (ch == '}') {
         _flushText();
+        _pendingSkip = 0;
         if (_stack.isNotEmpty) _state = _stack.removeLast();
         _at++;
       } else if (ch == r'\') {
@@ -190,7 +201,7 @@ class _Rtf {
       } else if (ch == '\r' || ch == '\n') {
         _at++;
       } else {
-        _char(ch.codeUnitAt(0));
+        _char(_decoded(ch.codeUnitAt(0)));
         _at++;
       }
     }
@@ -227,9 +238,7 @@ class _Rtf {
             radix: 16,
           );
           _at += 2;
-          if (byte != null) {
-            _char(byte >= 0x80 && byte <= 0x9F ? _cp1252[byte - 0x80] : byte);
-          }
+          if (byte != null) _char(_decoded(byte));
         case '*':
           // "Skip this group if you do not know what follows."
           final RegExpMatch? word = RegExp(
@@ -281,6 +290,12 @@ class _Rtf {
       word == 'shppict' || word == 'fldrslt';
 
   void _word(String word, int? value) {
+    if (word == 'bin') {
+      // That many bytes of anything at all, braces included.
+      _at = (_at + (value ?? 0).clamp(0, source.length)).clamp(0, source.length);
+      return;
+    }
+    if (word == 'fonttbl') _fontTable();
     if (_skipped.contains(word)) {
       _flushText();
       _state.skip = true;
@@ -308,11 +323,19 @@ class _Rtf {
         if (!_inTable) _blocks.add(const FlowPageBreak());
       case 'u':
         if (value != null) {
-          _char(value < 0 ? value + 65536 : value);
+          _char(value & 0xFFFF);
           _pendingSkip = _state.unicodeSkip;
         }
       case 'uc':
-        _state.unicodeSkip = value ?? 1;
+        _state.unicodeSkip = (value ?? 1).clamp(0, 100);
+      case 'ansicpg':
+        if (value != null && value > 0) _codePage = value;
+      case 'f':
+        _flushText();
+        _state.font = value;
+      case 'deff':
+        _defaultFont = value;
+        _state.font = value;
       case 'b':
         _flushText();
         _state.bold = on;
@@ -346,6 +369,7 @@ class _Rtf {
           ..strike = false
           ..hidden = false
           ..size = 12
+          ..font = _defaultFont
           ..color = 0;
       case 'pard':
         _align = FlowAlign.left;
@@ -420,11 +444,53 @@ class _Rtf {
     _at = end < 0 ? source.length : end;
   }
 
+  /// Notes which character set each font is for, leaving the group itself
+  /// to be skipped like any other.
+  void _fontTable() {
+    final String body = source.substring(_at, _groupEnd(_at));
+    int? font;
+    for (final RegExpMatch m in RegExp(
+      r'\\f(?:(\d+)|charset(\d+))(?!\d)',
+    ).allMatches(body)) {
+      if (m.group(1) != null) {
+        font = int.tryParse(m.group(1)!);
+        continue;
+      }
+      final int charset = int.tryParse(m.group(2)!) ?? 1;
+      final int? codePage = codePageOfCharset(charset);
+      // Set 0 is also what is written when nobody thought about it.
+      if (font != null && codePage != null && charset != 0) {
+        _fontCodePages[font] = codePage;
+      }
+    }
+  }
+
   /// Reads a picture group: its format and size from the control words,
-  /// then the bytes as hex.
+  /// then the bytes, as hex or as they are.
   void _picture() {
     final int end = _groupEnd(_at);
-    final String body = source.substring(_at, end);
+    final StringBuffer own = StringBuffer();
+    Uint8List? raw;
+    // Groups inside this one describe the picture — an id in hex among
+    // other things, which must not be taken for the start of it.
+    for (int i = _at; i < end; i++) {
+      final String ch = source[i];
+      if (ch == '{') {
+        i = _groupEnd(i + 1);
+        continue;
+      }
+      if (ch == r'\') {
+        final Match? bin = _binary.matchAsPrefix(source, i);
+        if (bin != null) {
+          final int to = _binaryEnd(bin);
+          raw = Uint8List.fromList(source.substring(bin.end, to).codeUnits);
+          i = to - 1;
+          continue;
+        }
+      }
+      own.write(ch);
+    }
+    final String body = own.toString();
     _at = end;
     if (_state.skip) return;
     final bool supported =
@@ -447,9 +513,9 @@ class _Rtf {
       if (digit) hex.writeCharCode(unit);
     }
     final String digits = hex.toString();
-    if (digits.length < 16) return;
-    final Uint8List bytes = Uint8List(digits.length ~/ 2);
-    for (int i = 0; i < bytes.length; i++) {
+    final Uint8List bytes = raw ?? Uint8List(digits.length ~/ 2);
+    if (bytes.length < 8) return;
+    for (int i = 0; raw == null && i < bytes.length; i++) {
       bytes[i] = int.parse(digits.substring(i * 2, i * 2 + 2), radix: 16);
     }
     _flushText();
@@ -468,13 +534,19 @@ class _Rtf {
     }
   }
 
+  static final RegExp _binary = RegExp(r'\\bin(\d{1,9}) ?');
+
+  int _binaryEnd(Match bin) =>
+      (bin.end + int.parse(bin.group(1)!)).clamp(0, source.length);
+
   /// The index of the brace that closes the group [from] is inside.
   int _groupEnd(int from) {
     int depth = 0;
     for (int i = from; i < source.length; i++) {
       final String ch = source[i];
       if (ch == r'\') {
-        i++;
+        final Match? bin = _binary.matchAsPrefix(source, i);
+        i = bin == null ? i + 1 : _binaryEnd(bin) - 1;
       } else if (ch == '{') {
         depth++;
       } else if (ch == '}') {

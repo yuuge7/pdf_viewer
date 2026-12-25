@@ -630,6 +630,17 @@ void main() {
       ]);
     });
 
+    test('a landscape appendix does not turn the whole document', () {
+      final FlowDocument document = DocxReader.read(
+        docxOf(
+          '<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr>'
+          '<w:r><w:t>report</w:t></w:r></w:p>${p('appendix')}'
+          '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>',
+        ),
+      );
+      expect(document.pageWidth, closeTo(595.3, 0.01));
+    });
+
     test('takes the paper from the section, and breaks between sections', () {
       final FlowDocument document = DocxReader.read(
         docxOf(
@@ -646,7 +657,9 @@ void main() {
         document.blocks
             .map((b) => b is FlowParagraph ? b.text : '<break>')
             .toList(),
-        ['first section', '<break>', 'second', 'third'],
+        // The type is the section's own: the second one runs on after the
+        // first, and the third, which says nothing, starts a page.
+        ['first section', 'second', '<break>', 'third'],
       );
       expect(document.pageWidth, 792);
       expect(document.pageHeight, 612);
@@ -690,6 +703,22 @@ void main() {
       // What stands in for the missing characters is not itself text.
       expect(text, contains(' and  and '));
       expect(text, isNot(contains('漢')));
+    });
+
+    test('a picture claiming to be enormous is left out', () async {
+      final Uint8List png = img.encodePng(
+        img.Image(width: 1, height: 1, numChannels: 4),
+      );
+      ByteData.sublistView(png)
+        ..setUint32(16, 50000)
+        ..setUint32(20, 50000);
+      final Uint8List pdf = await render(
+        FlowDocument([
+          const FlowParagraph([FlowRun('before')]),
+          FlowImage(png),
+        ]),
+      );
+      expect(textOf(pdf), contains('before'));
     });
 
     test('drops characters that take no room and maps odd spaces', () async {

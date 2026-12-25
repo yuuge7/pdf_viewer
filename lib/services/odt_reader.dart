@@ -5,6 +5,7 @@ import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
 import 'flow_document.dart';
+import 'zip_package.dart';
 
 /// Reads an OpenDocument text (.odt) file into a [FlowDocument].
 ///
@@ -18,7 +19,7 @@ class OdtReader {
   static FlowDocument read(Uint8List bytes) {
     final Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes);
+      archive = ZipPackage.open(bytes);
     } catch (_) {
       throw const FormatException('This is not an OpenDocument file.');
     }
@@ -30,12 +31,10 @@ class OdtReader {
   }
 
   static XmlDocument? _part(Archive archive, String name) {
-    final ArchiveFile? file = archive.findFile(name);
-    if (file == null) return null;
+    final Uint8List? bytes = ZipPackage.bytes(archive, name);
+    if (bytes == null) return null;
     try {
-      return XmlDocument.parse(
-        utf8.decode(file.readBytes()!, allowMalformed: true),
-      );
+      return XmlDocument.parse(utf8.decode(bytes, allowMalformed: true));
     } catch (_) {
       return null;
     }
@@ -77,7 +76,13 @@ class _Odt {
 
   /// Every style by name: its parent, and its properties as written.
   final Map<String, (String?, Map<String, String>)> _styles = {};
-  final Set<String> _numberedLists = {};
+
+  /// The levels of each list style that count; the others have bullets.
+  final Map<String, Set<int>> _numberedLevels = {};
+
+  /// The number each list style reached at each level, for a list that says
+  /// it carries on from the one before.
+  final Map<(String?, int), int> _reached = {};
 
   _Odt(this.archive, this.content, this.styles);
 
@@ -117,9 +122,12 @@ class _Odt {
     for (final XmlElement e in document.rootElement.descendantElements) {
       if (e.name.local == 'list-style') {
         final String? name = _attr(e, 'name');
-        final XmlElement? first = e.childElements.firstOrNull;
-        if (name != null && first?.name.local == 'list-level-style-number') {
-          _numberedLists.add(name);
+        if (name != null) {
+          _numberedLevels[name] = {
+            for (final XmlElement level in e.childElements)
+              if (level.name.local == 'list-level-style-number')
+                int.tryParse(_attr(level, 'level') ?? '') ?? 1,
+          };
         }
         continue;
       }
@@ -220,7 +228,7 @@ class _Odt {
     if (body == null) {
       throw const FormatException('This is not an OpenDocument text file.');
     }
-    _walkBlocks(body, 0, null);
+    _walkBlocks(body, 0);
     return FlowDocument(
       _blocks.isEmpty ? const [FlowParagraph([FlowRun('')])] : _blocks,
       pageWidth: pageWidth,
@@ -232,30 +240,35 @@ class _Odt {
     );
   }
 
-  /// [counters] holds the next number for a numbered list, or null in a
-  /// bulleted one or outside any list.
-  void _walkBlocks(XmlElement parent, int listDepth, List<int>? counters) {
+  void _walkBlocks(XmlElement parent, int listDepth) {
     for (final XmlElement e in parent.childElements) {
       switch (e.name.local) {
         case 'p' || 'h':
           _paragraph(e, listDepth, null);
         case 'list':
-          _list(e, listDepth + 1);
+          _list(e, listDepth + 1, null);
         case 'table':
           _table(e);
         case 'section' || 'text-box' || 'frame':
-          _walkBlocks(e, listDepth, counters);
+          _walkBlocks(e, listDepth);
       }
     }
   }
 
-  void _list(XmlElement list, int depth) {
-    final bool numbered = _numberedLists.contains(_attr(list, 'style-name'));
-    int number = 1;
+  /// [inherited] is the style of the list this one is inside, which is its
+  /// own as well unless it names another.
+  void _list(XmlElement list, int depth, String? inherited) {
+    final String? style = _attr(list, 'style-name') ?? inherited;
+    final bool numbered = _numberedLevels[style]?.contains(depth) ?? false;
+    final bool continues =
+        _attr(list, 'continue-numbering') == 'true' ||
+        _attr(list, 'continue-list') != null;
+    int number = continues ? (_reached[(style, depth)] ?? 0) + 1 : 1;
     for (final XmlElement item in list.childElements) {
       if (item.name.local != 'list-item' && item.name.local != 'list-header') {
         continue;
       }
+      number = int.tryParse(_attr(item, 'start-value') ?? '') ?? number;
       bool first = true;
       for (final XmlElement e in item.childElements) {
         switch (e.name.local) {
@@ -269,10 +282,11 @@ class _Odt {
             _paragraph(e, depth, marker);
             first = false;
           case 'list':
-            _list(e, depth + 1);
+            _list(e, depth + 1, style);
         }
       }
     }
+    _reached[(style, depth)] = number - 1;
   }
 
   void _paragraph(XmlElement e, int listDepth, String? marker) {
@@ -321,12 +335,22 @@ class _Odt {
       runs = [];
     }
 
+    // White space in the file is only layout: any amount of it is one
+    // space, and none at the start of a paragraph. Real ones are elements.
+    bool afterSpace = true;
     void inline(XmlNode node, _Look current) {
-      if (node is XmlText) {
-        if (node.value.isNotEmpty) runs.add(current.run(node.value));
+      if (node is XmlText || node is XmlCDATA) {
+        String text = (node.value ?? '').replaceAll(RegExp(r'[ \t\r\n]+'), ' ');
+        if (afterSpace && text.startsWith(' ')) text = text.substring(1);
+        if (text.isEmpty) return;
+        afterSpace = text.endsWith(' ');
+        runs.add(current.run(text));
         return;
       }
       if (node is! XmlElement) return;
+      if (const {'s', 'tab', 'line-break'}.contains(node.name.local)) {
+        afterSpace = false;
+      }
       switch (node.name.local) {
         case 'span' || 'a':
           final _Look next = _look(
@@ -338,7 +362,9 @@ class _Odt {
           }
         case 's':
           runs.add(
-            current.run(' ' * (int.tryParse(_attr(node, 'c') ?? '') ?? 1)),
+            current.run(
+              ' ' * (int.tryParse(_attr(node, 'c') ?? '') ?? 1).clamp(1, 1000),
+            ),
           );
         case 'tab':
           runs.add(current.run('\t'));
@@ -374,10 +400,15 @@ class _Odt {
       if (child.name.local != 'image') continue;
       final String? href = _attr(child, 'href');
       if (href == null) return null;
-      final ArchiveFile? file = archive.findFile(
-        href.startsWith('./') ? href.substring(2) : href,
-      );
-      final Uint8List? bytes = file?.readBytes();
+      final Uint8List? bytes;
+      try {
+        bytes = ZipPackage.bytes(
+          archive,
+          href.startsWith('./') ? href.substring(2) : href,
+        );
+      } on FormatException {
+        return null; // The text is worth having without it.
+      }
       if (bytes == null) return null;
       return FlowImage(
         bytes,
@@ -388,6 +419,8 @@ class _Odt {
     return null;
   }
 
+  static const List<FlowBlock> _nothing = [FlowParagraph([FlowRun('')])];
+
   void _table(XmlElement table) {
     final List<FlowRow> rows = [];
     void collect(XmlElement parent) {
@@ -397,26 +430,40 @@ class _Odt {
             collect(e);
           case 'table-row':
             final List<FlowCell> cells = [];
+            int count(XmlElement of, String name, int most) =>
+                (int.tryParse(_attr(of, name) ?? '') ?? 1).clamp(1, most);
+            void add(FlowCell cell, int times) {
+              for (int i = 0; i < times && cells.length < 64; i++) {
+                cells.add(cell);
+              }
+            }
+
+            // Columns the last cell reaches over, whose own cells follow it.
+            int spanned = 0;
             for (final XmlElement cell in e.childElements) {
+              final int repeated = count(cell, 'number-columns-repeated', 64);
+              if (cell.name.local == 'covered-table-cell') {
+                // Any others are under a cell of a row above, and hold the
+                // columns after them in place.
+                final int under = repeated - spanned;
+                spanned = under < 0 ? -under : 0;
+                if (under > 0) add(const FlowCell(_nothing), under);
+                continue;
+              }
               if (cell.name.local != 'table-cell') continue;
               final List<FlowBlock> outer = _sink;
               final List<FlowBlock> inner = [];
               _sink = inner;
-              _walkBlocks(cell, 0, null);
+              _walkBlocks(cell, 0);
               _sink = outer;
-              cells.add(
-                FlowCell(
-                  inner.isEmpty ? const [FlowParagraph([FlowRun('')])] : inner,
-                  span:
-                      (int.tryParse(
-                                _attr(cell, 'number-columns-spanned') ?? '',
-                              ) ??
-                              1)
-                          .clamp(1, 50),
-                ),
-              );
+              final int span = count(cell, 'number-columns-spanned', 50);
+              spanned = span - 1;
+              add(FlowCell(inner.isEmpty ? _nothing : inner, span: span), repeated);
             }
-            if (cells.isNotEmpty) rows.add(FlowRow(cells));
+            if (cells.isEmpty) continue;
+            for (int i = count(e, 'number-rows-repeated', 200); i > 0; i--) {
+              rows.add(FlowRow(cells));
+            }
         }
       }
     }

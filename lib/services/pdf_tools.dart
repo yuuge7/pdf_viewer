@@ -1,3 +1,4 @@
+import 'dart:convert' show utf8;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
@@ -314,8 +315,10 @@ class PdfTools {
       if (match == null) {
         throw FormatException('"$part" is not a page or a range like 2-5.');
       }
-      final int from = int.parse(match.group(1)!);
-      final int to = match.group(2) == null ? from : int.parse(match.group(2)!);
+      // A number too long to be one is past the end of any document.
+      int page(String digits) => int.tryParse(digits) ?? pageCount + 1;
+      final int from = page(match.group(1)!);
+      final int to = match.group(2) == null ? from : page(match.group(2)!);
       if (from < 1 || to < 1 || from > pageCount || to > pageCount) {
         throw FormatException(
           '"$part" is outside this document (1-$pageCount).',
@@ -357,7 +360,9 @@ class PdfTools {
     );
 
     final Directory outbox = await newOutbox();
-    final String base = baseNameOf(documentName);
+    // Shortened here, not with the label on, or the names of all the parts
+    // of a document with a long one could come out the same.
+    final String base = _shortened(baseNameOf(documentName), 150);
     final List<File> files = [];
     final Set<String> used = {};
     for (int i = 0; i < parts.length; i++) {
@@ -633,12 +638,42 @@ class PdfTools {
     return dot > 0 ? name.substring(0, dot) : name;
   }
 
-  /// Strips what cannot go in a file name. Never empty.
+  /// Strips what cannot go in a file name, and shortens it to what a file
+  /// system takes. Never empty.
   static String safeFileName(String name) {
     final String cleaned = name
         .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), '_')
         .trim();
-    return cleaned.isEmpty ? 'document' : cleaned;
+    // A name of dots alone is a folder.
+    if (cleaned.isEmpty || RegExp(r'^\.+$').hasMatch(cleaned)) {
+      return 'document';
+    }
+    // Android allows 255 bytes; what is left is for a suffix and extension.
+    const int limit = 200;
+    if (utf8.encode(cleaned).length <= limit) return cleaned;
+    final int dot = cleaned.lastIndexOf('.');
+    final String extension = dot > 0 && cleaned.length - dot <= 6
+        ? cleaned.substring(dot)
+        : '';
+    return '${_shortened(cleaned.substring(0, cleaned.length - extension.length), limit - 24)}$extension';
+  }
+
+  /// As much of the start of [text] as takes [bytes] bytes, letters whole.
+  static String _shortened(String text, int bytes) {
+    final StringBuffer out = StringBuffer();
+    int used = 0;
+    for (final int rune in text.runes) {
+      used += rune < 0x80
+          ? 1
+          : rune < 0x800
+          ? 2
+          : rune < 0x10000
+          ? 3
+          : 4;
+      if (used > bytes) break;
+      out.writeCharCode(rune);
+    }
+    return out.toString().trimRight();
   }
 
   static Future<File> _writeOut(

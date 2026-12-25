@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 
 import '../services/image_engine.dart';
@@ -405,7 +406,8 @@ class _ImageEditorScreenState extends State<ImageEditorScreen> {
       if (data == null) throw const FormatException('unreadable');
       final Uint8List pixels = data.buffer.asUint8List();
       bool alpha = false;
-      for (int at = 3; at < pixels.length; at += 4 * 97) {
+      // Every one: a picture clear only in its corners is still clear there.
+      for (int at = 3; at < pixels.length; at += 4) {
         if (pixels[at] != 255) {
           alpha = true;
           break;
@@ -927,6 +929,15 @@ class _ImageEditorScreenState extends State<ImageEditorScreen> {
 
   // --- Gestures ---------------------------------------------------------------
 
+  /// A pen put down and lifted leaves a dot; nothing else is made by a tap.
+  void _onTapUp(TapUpDetails details) {
+    if (_tool != _Tool.draw || (_pen != _Pen.pen && _pen != _Pen.marker)) {
+      return;
+    }
+    _onPanStart(DragStartDetails(localPosition: details.localPosition));
+    _onPanEnd(DragEndDetails());
+  }
+
   void _onPanStart(DragStartDetails details) {
     if (_busy || _shown == null) return;
     final Offset local = details.localPosition;
@@ -1136,8 +1147,9 @@ class _ImageEditorScreenState extends State<ImageEditorScreen> {
         note: _exif.isEmpty
             ? null
             : 'The copy carries no camera or location data.',
+        // Closing the sheet without choosing anything saves nothing.
+        onExported: () => _dirty = false,
       );
-      _dirty = false;
     } catch (e) {
       _message('Could not save the picture: $e');
     } finally {
@@ -1297,6 +1309,8 @@ class _ImageEditorScreenState extends State<ImageEditorScreen> {
                               if (shown == null) return const SizedBox.shrink();
                               return GestureDetector(
                                 behavior: HitTestBehavior.opaque,
+                                dragStartBehavior: DragStartBehavior.down,
+                                onTapUp: _onTapUp,
                                 onPanStart: _onPanStart,
                                 onPanUpdate: _onPanUpdate,
                                 onPanEnd: _onPanEnd,

@@ -17,6 +17,7 @@ import 'pptx_reader.dart';
 import 'rtf_reader.dart';
 import 'sheet/workbook.dart';
 import 'sheet/xlsx_file.dart';
+import 'zip_package.dart';
 
 /// What a file handed over by another app turned out to be.
 enum ImportKind {
@@ -82,6 +83,10 @@ class DocumentImport {
   /// How much of a file [kindOf] looks at.
   static const int _headBytes = 1024;
 
+  /// An Office file past this is mostly pictures, and would not fit in
+  /// memory unpacked.
+  static const int _maxOfficeBytes = 100 * 1024 * 1024;
+
   /// A workbook past this would take minutes to lay out on a phone.
   static const int _maxSheetBytes = 30 * 1024 * 1024;
 
@@ -140,7 +145,11 @@ class DocumentImport {
       // No header where one belongs; the viewer gets to report that.
       return ImportKind.pdf;
     }
-    final bool binary = head.contains(0);
+    final bool utf16 = at(0, const [0xFF, 0xFE]) || at(0, const [0xFE, 0xFF]);
+    // A zero byte is the mark of a binary file wearing a text label, except
+    // in UTF-16, where every other byte of plain text is one. "Unicode
+    // text" from Excel is exactly that.
+    final bool binary = !utf16 && head.contains(0);
     if (!binary &&
         (mime == 'text/csv' ||
             mime == 'text/comma-separated-values' ||
@@ -151,7 +160,7 @@ class DocumentImport {
     }
     if (!binary) {
       final String start = String.fromCharCodes(
-        head.take(256),
+        head.take(256).where((b) => b != 0 && b < 0x80),
       ).trimLeft().toLowerCase();
       if (mime == 'text/html' ||
           mime == 'application/xhtml+xml' ||
@@ -163,11 +172,8 @@ class DocumentImport {
         return ImportKind.html;
       }
     }
-    if (mime.startsWith('text/') || lower.endsWith('.txt')) {
-      final bool utf16 =
-          at(0, const [0xFF, 0xFE]) || at(0, const [0xFE, 0xFF]);
-      // A zero byte is the mark of a binary file wearing a text label.
-      if (utf16 || !head.contains(0)) return ImportKind.text;
+    if (!binary && (mime.startsWith('text/') || lower.endsWith('.txt'))) {
+      return ImportKind.text;
     }
     return ImportKind.unsupported;
   }
@@ -189,6 +195,7 @@ class DocumentImport {
     // Every Office file is a zip; which one is a matter of what is inside.
     if (kind != ImportKind.word) return kind;
     try {
+      if (await file.length() > _maxOfficeBytes) return kind;
       final Uint8List bytes = await file.readAsBytes();
       final ImportKind? inside = await Isolate.run(() => zipKind(bytes));
       return inside ?? kind;
@@ -202,7 +209,7 @@ class DocumentImport {
   static ImportKind? zipKind(Uint8List bytes) {
     final Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes);
+      archive = ZipPackage.open(bytes);
     } catch (_) {
       return null;
     }
@@ -214,7 +221,13 @@ class DocumentImport {
     // OpenDocument says what it is in a part of its own.
     final ArchiveFile? type = archive.findFile('mimetype');
     if (type != null && archive.findFile('content.xml') != null) {
-      final String mime = String.fromCharCodes(type.readBytes() ?? const []);
+      final Uint8List mimeBytes;
+      try {
+        mimeBytes = ZipPackage.unpack(type, limit: 1024);
+      } on FormatException {
+        return null;
+      }
+      final String mime = String.fromCharCodes(mimeBytes);
       if (mime.contains('opendocument.text')) return ImportKind.openDocument;
     }
     return null;
@@ -349,6 +362,9 @@ class DocumentImport {
     final File file = source.file;
     if (kind == ImportKind.text && await file.length() > _maxTextBytes) {
       throw const ImportException('This text file is too large to convert.');
+    }
+    if (await file.length() > _maxOfficeBytes) {
+      throw const ImportException('This document is too large to convert.');
     }
     final Uint8List bytes = await file.readAsBytes();
     final FlowFonts fonts = await loadFonts();

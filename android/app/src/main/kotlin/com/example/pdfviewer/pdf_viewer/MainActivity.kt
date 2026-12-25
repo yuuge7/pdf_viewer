@@ -1,5 +1,6 @@
 package com.example.pdfviewer.pdf_viewer
 
+import android.annotation.TargetApi
 import android.app.Activity
 import android.app.SearchManager
 import android.content.ActivityNotFoundException
@@ -10,6 +11,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
@@ -28,7 +31,11 @@ import android.print.PrintManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.view.WindowManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import io.flutter.embedding.android.FlutterActivity
@@ -39,6 +46,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Collections
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -78,6 +86,13 @@ class MainActivity : FlutterActivity() {
 
         /** JPEG cannot encode either side longer than this. */
         const val MAX_JPEG_SIDE = 65_000
+
+        /**
+         * Cache copies made since the process started, which the sweep leaves
+         * alone: an app left running for days may still be showing one. Held
+         * by the process, because the activity can be recreated under it.
+         */
+        val copiesInUse: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     }
 
     private var pendingResult: MethodChannel.Result? = null
@@ -109,14 +124,29 @@ class MainActivity : FlutterActivity() {
 
     private var channel: MethodChannel? = null
 
+    /** Whether this activity takes the place of one the system had put away. */
+    private var restored = false
+
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // Read before the engine is configured, which happens inside.
+        restored = savedInstanceState != null
+        super.onCreate(savedInstanceState)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .apply { setMethodCallHandler { call, result -> onMethodCall(call, result) } }
-        launchUri = viewUriOf(intent)
+        // Started again from Recents after it was closed, the app gets the
+        // intent it was first started with; the document in it was dealt
+        // with then. Brought back after the system put it away, it goes on
+        // with that document.
+        val replayed = !restored &&
+            (intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        launchUri = if (replayed) null else viewUriOf(intent)
         launchType = intent?.type
     }
 
@@ -136,7 +166,7 @@ class MainActivity : FlutterActivity() {
             try {
                 val payload = describe(uri, type)
                 main.post { channel?.invokeMethod("documentOpened", payload) }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 // Nothing to open; the app simply stays where it was.
             }
         }
@@ -144,7 +174,33 @@ class MainActivity : FlutterActivity() {
 
     private fun viewUriOf(intent: Intent?): Uri? {
         if (intent?.action != Intent.ACTION_VIEW) return null
-        return intent.data
+        return intent.data?.takeUnless { isOwnData(it) }
+    }
+
+    /**
+     * Whether [uri] leads into this app's private storage.
+     *
+     * Any app can send a VIEW intent, and it is opened with this app's own
+     * rights, so one pointing back in here would have the app treat its
+     * settings or another document's working copy as something handed to it.
+     */
+    private fun isOwnData(uri: Uri): Boolean {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path ?: return true
+            return try {
+                val home = File(applicationInfo.dataDir).canonicalFile
+                File(path).canonicalFile.startsWith(home)
+            } catch (_: Exception) {
+                true
+            }
+        }
+        // "10@authority" names the user the provider runs as.
+        val authority = uri.authority?.substringAfterLast('@') ?: return false
+        return try {
+            packageManager.resolveContentProvider(authority, 0)?.packageName == packageName
+        } catch (_: Exception) {
+            false
+        }
     }
 
     override fun onDestroy() {
@@ -227,7 +283,14 @@ class MainActivity : FlutterActivity() {
                 result.success(null)
             }
             "sdkInt" -> result.success(Build.VERSION.SDK_INT)
-            "openUrl" -> launch(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url")!!)), result)
+            "openUrl" -> {
+                val url = Uri.parse(call.argument<String>("url")!!)
+                if (url.scheme?.lowercase() in setOf("https", "http", "mailto")) {
+                    launch(Intent(Intent.ACTION_VIEW, url), result)
+                } else {
+                    result.error("no_app", "That is not a web address.", null)
+                }
+            }
             "viewUri" -> {
                 val view = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(Uri.parse(call.argument<String>("uri")!!), call.argument<String>("mime"))
@@ -275,6 +338,9 @@ class MainActivity : FlutterActivity() {
             result.success(null)
         } catch (e: ActivityNotFoundException) {
             result.error("no_app", "No app on this device can open that.", null)
+        } catch (e: RuntimeException) {
+            // Not allowed to pass the file on, or more text than fits.
+            result.error("failed", e.message ?: "That could not be opened.", null)
         }
     }
 
@@ -339,12 +405,19 @@ class MainActivity : FlutterActivity() {
         }
         printingWebView = webView
         var finished = false
+        var target: ParcelFileDescriptor? = null
         fun finish(error: Throwable?) {
             if (finished) return
             finished = true
             main.post {
                 printingWebView = null
                 webView.destroy()
+                // Here rather than where it was opened: when the time runs
+                // out nobody reports back to close it.
+                try {
+                    target?.close()
+                } catch (_: Exception) {
+                }
                 if (error == null) {
                     result.success(outPath)
                 } else {
@@ -358,10 +431,19 @@ class MainActivity : FlutterActivity() {
         webView.settings.javaScriptEnabled = false
         webView.settings.blockNetworkLoads = true
         webView.settings.allowFileAccess = false
+        webView.settings.allowContentAccess = false
         // Nothing here may leave Dart waiting for ever.
         main.postDelayed({ finish(RuntimeException("The page took too long to render.")) }, 15_000)
         var started = false
         webView.webViewClient = object : WebViewClient() {
+            // A page can bring its renderer down, by size alone. Unanswered,
+            // that takes this app with it.
+            @TargetApi(Build.VERSION_CODES.O)
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                finish(RuntimeException("The page is too much for this device."))
+                return true
+            }
+
             override fun onPageFinished(view: WebView, url: String?) {
                 // Reported more than once for some pages.
                 if (started) return
@@ -371,7 +453,8 @@ class MainActivity : FlutterActivity() {
                 // only queues what is posted to it, for an attach that never
                 // comes.
                 main.postDelayed({
-                    try {
+                    // The view is gone by now if the time ran out meanwhile.
+                    if (!finished) try {
                         val base = if (letter) PrintAttributes.MediaSize.NA_LETTER
                         else PrintAttributes.MediaSize.ISO_A4
                         val attributes = PrintAttributes.Builder()
@@ -389,11 +472,8 @@ class MainActivity : FlutterActivity() {
                                 ParcelFileDescriptor.MODE_TRUNCATE or
                                 ParcelFileDescriptor.MODE_READ_WRITE
                         )
+                        target = out
                         PdfWriter.write(view.createPrintDocumentAdapter("document"), attributes, out) { error ->
-                            try {
-                                out.close()
-                            } catch (_: Exception) {
-                            }
                             finish(error)
                         }
                     } catch (e: Throwable) {
@@ -415,10 +495,20 @@ class MainActivity : FlutterActivity() {
                 // and takes the whole app down. Void replies must be null.
                 val encodable = if (value is Unit) null else value
                 main.post { result.success(encodable) }
-            } catch (e: Exception) {
-                main.post { result.error("failed", e.message, null) }
+            } catch (e: Throwable) {
+                fail(result, e)
             }
         }
+    }
+
+    /**
+     * Replies with [e], which may be an Error and not only an Exception: a
+     * page too large to draw runs out of memory, and left uncaught on the
+     * worker that ends the app and whatever was not saved in it.
+     */
+    private fun fail(result: MethodChannel.Result, e: Throwable) {
+        val message = if (e is OutOfMemoryError) "There is not enough memory for this." else e.message
+        main.post { result.error("failed", message, null) }
     }
 
     // --- Picking -------------------------------------------------------------
@@ -580,8 +670,8 @@ class MainActivity : FlutterActivity() {
                         mapOf("path" to copyToCache(it.toString()), "name" to displayName(it))
                     }
                     main.post { result.success(picked) }
-                } catch (e: Exception) {
-                    main.post { result.error("failed", e.message, null) }
+                } catch (e: Throwable) {
+                    fail(result, e)
                 }
             }
             return
@@ -609,8 +699,8 @@ class MainActivity : FlutterActivity() {
                     if (createSource != null) writeDocument(uri.toString(), createSource)
                     val payload = mapOf("uri" to uri.toString(), "name" to displayName(uri))
                     main.post { result.success(payload) }
-                } catch (e: Exception) {
-                    main.post { result.error("failed", e.message, null) }
+                } catch (e: Throwable) {
+                    fail(result, e)
                 }
             }
             return
@@ -648,8 +738,8 @@ class MainActivity : FlutterActivity() {
                     }
                 )
                 main.post { result.success(payload) }
-            } catch (e: Exception) {
-                main.post { result.error("failed", e.message, null) }
+            } catch (e: Throwable) {
+                fail(result, e)
             }
         }
     }
@@ -719,10 +809,16 @@ class MainActivity : FlutterActivity() {
         // A unique name: several documents picked at once are copied within
         // the same millisecond.
         val target = File.createTempFile("open_", ".$extension", cacheDir)
-        contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "Could not open $uriString" }
-            target.outputStream().use { input.copyTo(it) }
+        try {
+            contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "Could not open $uriString" }
+                target.outputStream().use { input.copyTo(it) }
+            }
+        } catch (e: Throwable) {
+            target.delete()
+            throw e
         }
+        copiesInUse.add(target.name)
         return target.absolutePath
     }
 
@@ -735,42 +831,96 @@ class MainActivity : FlutterActivity() {
         // it before a single byte of the new content lands. A failure part way
         // through would leave them with a destroyed file and no copy anywhere,
         // so keep the previous contents until the new ones are safely written.
-        val rollback = File(cacheDir, "rollback_${System.currentTimeMillis()}.pdf")
-        var haveRollback = false
-        try {
-            contentResolver.openInputStream(uri)?.use { input ->
-                rollback.outputStream().use { input.copyTo(it) }
-                haveRollback = true
-            }
+        val previous = try {
+            contentResolver.openInputStream(uri)
         } catch (_: Exception) {
-            // Unreadable source; there is nothing to preserve.
+            // A document that cannot be read has nothing here to preserve.
+            null
+        }
+        val rollback = if (previous == null) null else File.createTempFile("rollback_", ".pdf", cacheDir)
+        if (previous != null && rollback != null) {
+            try {
+                previous.use { input -> rollback.outputStream().use { input.copyTo(it) } }
+            } catch (e: Throwable) {
+                // There is something, and nowhere to keep it: most likely the
+                // storage is full, and then the save would not fit either.
+                rollback.delete()
+                throw IllegalStateException(
+                    "The document was not touched: there was no room to keep it safe while saving.",
+                    e
+                )
+            }
         }
 
+        // Until the stream is open the document is still whole, and putting
+        // it "back" could only do harm.
+        var opened = false
         try {
             // "wt" truncates. Without it a shorter document leaves the tail of
             // the previous contents behind and the file is corrupt.
             contentResolver.openOutputStream(uri, "wt").use { output ->
                 requireNotNull(output) { "Could not open $uriString for writing" }
+                opened = true
                 source.inputStream().use { it.copyTo(output) }
-                if (output is java.io.FileOutputStream) output.fd.sync()
+                output.flush()
+                if (output is FileOutputStream) {
+                    try {
+                        Os.fsync(output.fd)
+                    } catch (e: ErrnoException) {
+                        // A cloud provider hands over a pipe, which has no
+                        // disk to be written through to. Anything else means
+                        // the bytes did not get there.
+                        if (e.errno != OsConstants.EINVAL) throw e
+                    }
+                }
             }
-        } catch (e: Exception) {
-            if (haveRollback) {
+            rollback?.delete()
+        } catch (e: Throwable) {
+            if (opened && rollback != null) {
                 try {
-                    contentResolver.openOutputStream(uri, "wt")?.use { output ->
+                    contentResolver.openOutputStream(uri, "wt").use { output ->
+                        requireNotNull(output)
                         rollback.inputStream().use { it.copyTo(output) }
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
+                    val kept = rescue(rollback, displayName(uri))
                     throw IllegalStateException(
-                        "Save failed and the original could not be restored. " +
-                            "A copy of it is at ${rollback.absolutePath}",
+                        "Save failed and the original could not be restored. A copy of it is in $kept.",
                         e
                     )
                 }
             }
+            rollback?.delete()
             throw e
-        } finally {
-            if (haveRollback) rollback.delete()
+        }
+    }
+
+    /**
+     * Moves the only remaining copy of a document to where its owner can get
+     * at it, and says where that is. The cache is no such place: nobody can
+     * look in there, and the system empties it when it likes.
+     */
+    private fun rescue(copy: File, name: String): String {
+        val named = File(copy.parentFile, "recovered_$name")
+        val file = if (copy.renameTo(named)) named else copy
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                if (exportToMediaStore(listOf(file.path), "application/octet-stream", gallery = false) == 1) {
+                    file.delete()
+                    return "Download/$EXPORT_FOLDER, as ${file.name}"
+                }
+            } catch (_: Throwable) {
+                // The next best place.
+            }
+        }
+        val folder = getExternalFilesDir(null) ?: filesDir
+        return try {
+            val target = File(folder, file.name)
+            file.copyTo(target, overwrite = true)
+            file.delete()
+            target.absolutePath
+        } catch (_: Throwable) {
+            file.absolutePath
         }
     }
 
@@ -778,8 +928,9 @@ class MainActivity : FlutterActivity() {
      * Drops working copies from previous sessions.
      *
      * Every open writes a fresh `open_*` copy; without this they accumulate
-     * for the life of the install. Only files older than a day are touched, so
-     * the document currently open is never pulled out from under the viewer.
+     * for the life of the install. Only files older than a day and not opened
+     * since the app was started are touched, so the document currently open is
+     * never pulled out from under the viewer.
      * The prefix alone identifies them: a copy of something handed over by
      * another app keeps that file's extension, not `.pdf`.
      */
@@ -788,7 +939,8 @@ class MainActivity : FlutterActivity() {
         cacheDir.listFiles()?.forEach { file ->
             val stale = file.isFile &&
                 (file.name.startsWith("open_") || file.name.startsWith("rollback_")) &&
-                file.lastModified() < cutoff
+                file.lastModified() < cutoff &&
+                file.name !in copiesInUse
             if (stale) file.delete()
         }
     }
@@ -975,9 +1127,19 @@ class MainActivity : FlutterActivity() {
                 mimeFor(source.name, mime),
                 source.name
             ) ?: continue
-            contentResolver.openOutputStream(target, "w")?.use { output ->
-                source.inputStream().use { it.copyTo(output) }
+            try {
+                contentResolver.openOutputStream(target, "w").use { output ->
+                    requireNotNull(output) { "Could not write to that folder." }
+                    source.inputStream().use { it.copyTo(output) }
+                }
                 written++
+            } catch (e: Throwable) {
+                // Half a file under the right name is worse than none.
+                try {
+                    DocumentsContract.deleteDocument(contentResolver, target)
+                } catch (_: Exception) {
+                }
+                throw e
             }
         }
         return written
@@ -1013,7 +1175,7 @@ class MainActivity : FlutterActivity() {
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 contentResolver.update(item, values, null, null)
                 written++
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 contentResolver.delete(item, null, null)
                 throw e
             }
@@ -1034,14 +1196,23 @@ class MainActivity : FlutterActivity() {
         }
 
     private fun displayName(uri: Uri): String {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (index >= 0 && cursor.moveToFirst()) {
-                    cursor.getString(index)?.let { return it }
+        val given = try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
                 }
-            }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "document.pdf"
+        } catch (_: Exception) {
+            // Not every provider answers, and the document opens all the same.
+            null
+        }
+        // Another app's word for it, which ends up in file paths here: one
+        // that says "../" must not be able to choose the folder.
+        val name = (given ?: uri.lastPathSegment ?: "")
+            .substringAfterLast('/')
+            .filterNot { it.isISOControl() }
+            .trim()
+        return if (name.isEmpty() || name.all { it == '.' }) "document.pdf" else name
     }
 
     // --- Thumbnails ----------------------------------------------------------
@@ -1119,12 +1290,13 @@ class MainActivity : FlutterActivity() {
             require(count > 0) { "The document has no pages." }
             val gap = 12
             val ratios = DoubleArray(count) { i ->
-                renderer.openPage(i).use { it.height.toDouble() / it.width }
+                renderer.openPage(i).use { it.height.toDouble() / it.width.coerceAtLeast(1) }
             }
-            fun heightAt(w: Int): Int = ratios.sumOf { (w * it).roundToInt().coerceAtLeast(1) } + gap * (count - 1)
+            fun pageHeight(i: Int, w: Int): Int = (w * ratios[i]).roundToInt().coerceAtLeast(1)
+            fun heightAt(w: Int): Int = ratios.indices.sumOf { pageHeight(it, w) } + gap * (count - 1)
 
-            // 3000 wide keeps an A4 page under MAX_RENDER_PIXELS, so every
-            // page renders at exactly the strip width.
+            // 3000 wide keeps an A4 page under MAX_RENDER_PIXELS, so all but
+            // the longest pages render at exactly the strip width.
             var w = width.coerceIn(200, 3000)
             val budget = 40_000_000L
             while (w > 200 && (w.toLong() * heightAt(w) > budget || heightAt(w) > MAX_JPEG_SIDE)) {
@@ -1137,14 +1309,19 @@ class MainActivity : FlutterActivity() {
             try {
                 val canvas = Canvas(sheet)
                 canvas.drawColor(Color.rgb(224, 224, 224))
+                val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
                 var top = 0
                 for (i in 0 until count) {
+                    val bottom = top + pageHeight(i, w)
                     renderer.openPage(i).use { pdfPage ->
                         val bitmap = renderToBitmap(pdfPage, w)
-                        canvas.drawBitmap(bitmap, 0f, top.toFloat(), null)
-                        top += bitmap.height + gap
+                        // Into its place rather than at its size: one that was
+                        // shrunk to fit in memory is still a page as wide as
+                        // the others.
+                        canvas.drawBitmap(bitmap, null, Rect(0, top, w, bottom), smooth)
                         bitmap.recycle()
                     }
+                    top = bottom + gap
                 }
                 val out = File(outPath).apply { parentFile?.mkdirs() }
                 FileOutputStream(out).use { sheet.compress(Bitmap.CompressFormat.JPEG, quality, it) }
@@ -1160,7 +1337,7 @@ class MainActivity : FlutterActivity() {
      */
     private fun renderToBitmap(pdfPage: PdfRenderer.Page, width: Int): Bitmap {
         var w = width.coerceIn(16, 8000)
-        var h = (w.toDouble() * pdfPage.height / pdfPage.width).roundToInt().coerceAtLeast(1)
+        var h = (w.toDouble() * pdfPage.height / pdfPage.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(1)
         val pixels = w.toLong() * h
         if (pixels > MAX_RENDER_PIXELS) {
             val shrink = sqrt(MAX_RENDER_PIXELS.toDouble() / pixels)

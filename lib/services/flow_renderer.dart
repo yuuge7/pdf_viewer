@@ -6,6 +6,7 @@ import 'package:image/image.dart' as img;
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
 import 'flow_document.dart';
+import 'pictures.dart';
 
 /// The four cuts of the typeface a converted document is set in, as the
 /// bytes of their TrueType files.
@@ -658,32 +659,37 @@ class _Renderer {
       final bool png = bytes.length > 29 && starts(const [0x89, 0x50, 0x4E, 0x47]);
       // 16-bit and interlaced PNGs are the ones its decoder is not sure of.
       final bool plainPng = png && bytes[24] <= 8 && bytes[28] == 0;
-      if (starts(const [0xFF, 0xD8, 0xFF]) || plainPng) return PdfBitmap(bytes);
+      if (starts(const [0xFF, 0xD8, 0xFF])) return PdfBitmap(bytes);
+      // PdfBitmap makes room for a PNG by what its header claims, at some
+      // twenty-four bytes a pixel, before it looks at any of them.
+      final bool large = png && pngPixels(bytes) > 8 * 1000 * 1000;
+      if (plainPng && !large) return PdfBitmap(bytes);
 
       // Chosen by signature. Letting the decoder guess would have it read
       // any bytes at all as one of the formats that has none, and draw
       // noise where the document had a vector drawing.
-      final img.Image? decoded;
+      final img.Decoder decoder;
       if (png) {
-        decoded = img.decodePng(bytes);
+        decoder = img.PngDecoder();
       } else if (starts(const [0x47, 0x49, 0x46, 0x38])) {
-        decoded = img.decodeGif(bytes);
+        decoder = img.GifDecoder();
       } else if (starts(const [0x42, 0x4D])) {
-        decoded = img.decodeBmp(bytes);
+        decoder = img.BmpDecoder();
       } else if (starts(const [0x52, 0x49, 0x46, 0x46]) &&
           starts(const [0x57, 0x45, 0x42, 0x50], 8)) {
-        decoded = img.decodeWebP(bytes);
+        decoder = img.WebPDecoder();
       } else if (starts(const [0x49, 0x49, 0x2A, 0x00]) ||
           starts(const [0x4D, 0x4D, 0x00, 0x2A])) {
-        decoded = img.decodeTiff(bytes);
+        decoder = img.TiffDecoder();
       } else {
-        decoded = null;
+        return null;
       }
+      final img.Image? decoded = decodePicture(bytes, decoder: decoder);
       if (decoded == null) return null;
       return PdfBitmap(
-        decoded.numChannels == 4
+        decoded.hasAlpha && decoded.width * decoded.height <= 8 * 1000 * 1000
             ? img.encodePng(decoded)
-            : img.encodeJpg(decoded, quality: 88),
+            : img.encodeJpg(onWhite(decoded), quality: 88),
       );
     } catch (_) {
       return null;

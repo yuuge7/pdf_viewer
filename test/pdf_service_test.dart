@@ -232,16 +232,18 @@ void main() {
       expect(textOnPage(edited, 0), contains('MARKER1'));
     });
 
-    test('ignores strokes with fewer than two points', () async {
+    test('a tap leaves a dot, and a stroke of nothing leaves nothing', () async {
       final source = await buildDocument(1);
-      final edited = await PdfService.renderDrawAnnotation(source, 0, [
-        DrawStroke(
-          points: const [Offset(10, 10)],
-          color: Colors.blue,
-          width: 2,
-        ),
-      ]);
-      expect(() => textOnPage(edited, 0), returnsNormally);
+      Future<int> grown(List<Offset> points) async =>
+          (await PdfService.renderDrawAnnotation(source, 0, [
+            DrawStroke(points: points, color: Colors.blue, width: 2),
+          ])).length;
+      final int nothing = await grown(const []);
+      expect(await grown(const [Offset(10, 10)]), greaterThan(nothing));
+      expect(
+        await grown(const [Offset(10, 10), Offset(10, 10)]),
+        greaterThan(nothing),
+      );
     });
 
     test('rejects an out-of-range page', () async {

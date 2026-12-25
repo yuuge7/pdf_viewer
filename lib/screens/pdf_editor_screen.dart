@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show ImageDescriptor, ImmutableBuffer, PointMode;
 
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart'
     show SchedulerBinding, SchedulerPhase, Ticker;
@@ -85,16 +86,16 @@ const double kPageSpacing = 4.0;
 
 /// A stroke the user has drawn but not yet written into the PDF.
 ///
-/// Two representations are kept: [scenePoints] drives the live preview
+/// Two representations are kept: [displayPoints] drives the live preview
 /// overlay, [pagePoints] is what gets written. Both are resolved the moment
 /// the stroke is finished, while the viewer transform is guaranteed to be the
 /// one the user drew against.
 ///
-/// The preview is stored in *scene* space, not screen space, so that panning
-/// or zooming with pending work on screen moves the preview with the page
-/// instead of leaving it pinned to the glass.
+/// The preview is stored in the page's own displayed space, not on the
+/// screen, so that panning, zooming or turning the phone with pending work
+/// moves the preview with the page instead of leaving it pinned to the glass.
 class _PendingStroke {
-  final List<Offset> scenePoints;
+  final List<Offset> displayPoints;
   final List<Offset> pagePoints;
   final int pageIndex;
   final Color color;
@@ -107,7 +108,7 @@ class _PendingStroke {
   final ShapeKind? shape;
 
   const _PendingStroke({
-    required this.scenePoints,
+    required this.displayPoints,
     required this.pagePoints,
     required this.pageIndex,
     required this.color,
@@ -119,14 +120,15 @@ class _PendingStroke {
 
 /// A highlight, underline or strikethrough drawn but not yet written.
 class _PendingHighlight {
-  final Rect sceneBounds;
+  /// In displayed page space, as [_PendingStroke.displayPoints].
+  final Rect displayBounds;
   final Rect pageBounds;
   final int pageIndex;
   final Color color;
   final MarkupKind kind;
 
   const _PendingHighlight({
-    required this.sceneBounds,
+    required this.displayBounds,
     required this.pageBounds,
     required this.pageIndex,
     required this.color,
@@ -267,8 +269,9 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
   List<Size> _unrotatedPageSizes = const [];
   List<PdfPageTurn> _pageTurns = const [];
 
-  /// Page count of the last document that loaded. Unlike [_pageSizes] it
-  /// survives a viewer reset, so tools can ask for it from reflow mode.
+  /// Page count of [_currentFile], or 0 before it has loaded. Unlike
+  /// [_pageSizes] it survives a change of layout, so tools can ask for it
+  /// from reflow mode.
   int _pageCount = 0;
 
   int _currentPage = 1;
@@ -337,9 +340,10 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
   bool _editMode = false;
   EditTab _editTab = EditTab.edit;
 
-  /// History position when edit mode was entered, which is what the close
-  /// button goes back to.
-  int _editStartIndex = 0;
+  /// The document as it was when edit mode was entered, which is what the
+  /// close button goes back to. A file rather than a place in the history:
+  /// undoing past it and then editing drops it from there.
+  File? _editStart;
 
   List<_TextBox> _textBoxes = const [];
   String? _textBoxesPath;
@@ -372,7 +376,27 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     _pdfViewerController.dispose();
     if (_settings.keepScreenOn) DocumentService.setKeepScreenOn(false);
     if (_rotationLocked) SystemChrome.setPreferredOrientations(const []);
+    // The working copies end with the editor. For a protected document they
+    // are the only unencrypted ones, and should not wait for the sweep.
+    _deleteAll([
+      for (final File file in {..._history, ?_editStart})
+        if (_isWorkingCopy(file)) file,
+    ]);
     super.dispose();
+  }
+
+  /// Whether [file] is one this editor made for itself, and so may delete.
+  bool _isWorkingCopy(File file) =>
+      file.path != _doc.path &&
+      file.path != widget.document.path &&
+      file.uri.pathSegments.last.startsWith('edited_');
+
+  /// A new file for the next version of the document.
+  static Future<File> _newWorkingCopy() async {
+    final Directory directory = await getApplicationDocumentsDirectory();
+    return File(
+      '${directory.path}/edited_${DateTime.now().microsecondsSinceEpoch}.pdf',
+    );
   }
 
   Future<void> _loadPreferences() async {
@@ -421,11 +445,12 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       if (password == null) return false;
       try {
         final Uint8List open = await PdfStamps.renderUnlock(bytes, password);
-        final Directory directory = await getApplicationDocumentsDirectory();
-        final File copy = File(
-          '${directory.path}/edited_${DateTime.now().microsecondsSinceEpoch}.pdf',
-        );
+        final File copy = await _newWorkingCopy();
         await copy.writeAsBytes(open, flush: true);
+        if (!mounted) {
+          await _deleteAll([copy]);
+          return false;
+        }
         _password = password;
         _currentFile = copy;
         _history[0] = copy;
@@ -466,12 +491,12 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     setState(() => _isLoading = true);
     try {
       final List<int> bytes = await _pdfViewerController.saveDocument();
-      final Directory directory = await getApplicationDocumentsDirectory();
-      final File file = File(
-        '${directory.path}/edited_${DateTime.now().microsecondsSinceEpoch}.pdf',
-      );
+      final File file = await _newWorkingCopy();
       await file.writeAsBytes(bytes, flush: true);
-      if (!mounted) return false;
+      if (!mounted) {
+        await _deleteAll([file]);
+        return false;
+      }
       _viewerDirty = false;
       _swapDocument(file, addToHistory: true);
       return true;
@@ -632,6 +657,8 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
   // --- Text ------------------------------------------------------------------
 
   Future<void> _commitTextAnnotation(String text) async {
+    // The keyboard's Done and the tick can both be pressed.
+    if (_isLoading) return;
     final PdfPagePoint? target = _textTarget;
     if (target == null || text.trim().isEmpty) {
       setState(() {
@@ -643,14 +670,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       return;
     }
 
-    setState(() {
-      _isLoading = true;
-      _textPosition = null;
-      _textTarget = null;
-      _isEnteringText = false;
-      _textOverlayController.clear();
-    });
-
+    setState(() => _isLoading = true);
     final PdfEditResult result = await PdfService.addTextAnnotation(
       _currentFile,
       target.pageIndex,
@@ -660,9 +680,17 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _selectedTextSize,
     );
 
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     _handleResult(result, 'Text added');
-    setState(() => _activeTool = EditTool.none);
+    // What was typed stays where it is, to be tried again.
+    if (!result.isSuccess) return;
+    setState(() {
+      _activeTool = EditTool.none;
+      _textPosition = null;
+      _textTarget = null;
+      _isEnteringText = false;
+      _textOverlayController.clear();
+    });
   }
 
   // --- Draw / markup ---------------------------------------------------------
@@ -691,7 +719,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       ),
     );
 
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     // Only discard the pending work once it is safely in the document.
     if (result.isSuccess) _pendingHighlights.clear();
     _handleResult(result, 'Markup added');
@@ -750,7 +778,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       },
     );
 
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     if (result.isSuccess) _pendingDrawStrokes.clear();
     _handleResult(result, 'Drawing added');
     _syncOverlayTicker();
@@ -803,6 +831,12 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     }
   }
 
+  /// Deletes what an edit made after the editor was left: [dispose] could not
+  /// know of it, and it may be an unencrypted copy of a protected document.
+  Future<void> _dropLate(File? file) async {
+    if (file != null && _isWorkingCopy(file)) await _deleteAll([file]);
+  }
+
   // --- History ---------------------------------------------------------------
 
   /// [undoable] offers Undo with the message, for edits made from read
@@ -848,11 +882,13 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _targetPage = _currentPage;
       _targetScrollOffset = null;
       _targetZoom = null;
-    } else {
+    } else if (_pageSizes.isNotEmpty) {
       _targetPage = null;
       _targetScrollOffset = _pdfViewerController.scrollOffset;
       _targetZoom = _pdfViewerController.zoomLevel;
     }
+    // One replaced before it had loaded never got to where it was going, so
+    // the next one is still to go there.
 
     final PdfViewerController oldController = _pdfViewerController;
     final List<File> orphaned = [];
@@ -868,9 +904,10 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
           _history.add(file);
           _historyIndex++;
           // Lines covered in the previous version stay covered in this one.
-          _covered[file.path] = [...?_covered[_currentFile.path]];
+          _covered[file.path] ??= [...?_covered[_currentFile.path]];
         }
         _currentFile = file;
+        _pageCount = 0;
       }
 
       _pdfViewerKey = GlobalKey();
@@ -902,20 +939,32 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => oldController.dispose(),
     );
-    // Never delete the file the user opened.
-    _deleteAll(orphaned.where((f) => f.path != _doc.path));
+    // Never the file the user opened, nor the one X goes back to, nor one
+    // that is still in the history at another place.
+    _deleteAll(
+      orphaned.where(
+        (f) =>
+            _isWorkingCopy(f) &&
+            f.path != _editStart?.path &&
+            !_history.any((kept) => kept.path == f.path),
+      ),
+    );
   }
 
-  void _undo() {
-    if (_historyIndex <= 0) return;
-    _historyIndex--;
-    _swapDocument(_history[_historyIndex], addToHistory: false);
-  }
+  Future<void> _undo() => _step(-1);
 
-  void _redo() {
-    if (_historyIndex >= _history.length - 1) return;
-    _historyIndex++;
-    _swapDocument(_history[_historyIndex], addToHistory: false);
+  Future<void> _redo() => _step(1);
+
+  /// Moves through the history. Reached from a snack bar too, which outlives
+  /// both the edit it was shown for and this screen.
+  Future<void> _step(int by) async {
+    if (!mounted || _isLoading) return;
+    // Filling in a form is a step of its own, and the last one taken.
+    if (!await _flushViewer() || !mounted) return;
+    final int next = _historyIndex + by;
+    if (next < 0 || next >= _history.length) return;
+    _historyIndex = next;
+    _swapDocument(_history[next], addToHistory: false);
   }
 
   // --- Save ------------------------------------------------------------------
@@ -1059,6 +1108,8 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
 
     if (choice == 'discard') return true;
     if (choice == 'save' && mounted) {
+      // What is drawn but not applied is part of what is being saved.
+      if (!await _changeTool(EditTool.none) || !mounted) return false;
       await _savePdf();
       return !_hasUnsavedChanges;
     }
@@ -1068,6 +1119,8 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
   /// Replaces this editor with one on [ref], after the usual check for
   /// unsaved work.
   Future<void> _openOther(DocumentRef ref) async {
+    // Called from a snack bar, which may outlive this screen.
+    if (!mounted || _isLoading) return;
     if (!await _confirmLeave() || !mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(builder: (_) => PdfEditorScreen(document: ref)),
@@ -1086,7 +1139,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _editMode = true;
       _editTab = tab;
       _reflow = false;
-      _editStartIndex = _historyIndex;
+      _editStart = _currentFile;
     });
     if (relayout) _resetViewer(keepPage: true);
     if (tool != null) await _changeTool(tool);
@@ -1095,7 +1148,8 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
   /// Leaves edit mode. Without [keepChanges] everything done since entering
   /// is rolled back, after asking.
   Future<void> _exitEditMode({required bool keepChanges}) async {
-    final bool changed = _historyIndex != _editStartIndex;
+    final File start = _editStart ?? _currentFile;
+    final bool changed = _currentFile.path != start.path || _viewerDirty;
     if (!keepChanges && (changed || _hasPendingAnnotations)) {
       final bool? discard = await showDialog<bool>(
         context: context,
@@ -1138,10 +1192,16 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     _syncOverlayTicker();
 
     if (!keepChanges && changed) {
-      _historyIndex = _editStartIndex;
-      _resetViewer(file: _history[_historyIndex], keepPage: relayout);
+      final int index = _history.indexWhere((f) => f.path == start.path);
+      if (index >= 0) _historyIndex = index;
+      // No longer in the history, going back to it is one more change.
+      _resetViewer(file: start, addToHistory: index < 0, keepPage: relayout);
     } else if (relayout) {
       _resetViewer(keepPage: true);
+    }
+    _editStart = null;
+    if (_isWorkingCopy(start) && !_history.any((f) => f.path == start.path)) {
+      await _deleteAll([start]);
     }
   }
 
@@ -1151,9 +1211,8 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       await _commitPlacement();
       if (_placement != null) return;
     }
-    await _changeTool(EditTool.none);
     // A flush that failed leaves the work pending; stay so it is not lost.
-    if (_hasPendingAnnotations || !mounted) return;
+    if (!await _changeTool(EditTool.none) || !mounted) return;
     if (_hasUnsavedChanges) {
       await _savePdf();
       if (!mounted) return;
@@ -1166,8 +1225,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
 
   Future<void> _switchTab(EditTab tab) async {
     if (tab == _editTab) return;
-    await _changeTool(EditTool.none);
-    if (!mounted) return;
+    if (!await _changeTool(EditTool.none) || !mounted) return;
     setState(() {
       _placement = null;
       _editTab = tab;
@@ -1343,7 +1401,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       italic: edit.italic,
       color: edit.color,
     );
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     _handleResult(
       result,
       edit.text.trim().isEmpty ? 'Line removed' : 'Text updated',
@@ -1358,8 +1416,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
   // --- Images and signatures -------------------------------------------------
 
   Future<void> _pickImageToPlace() async {
-    await _changeTool(EditTool.none);
-    if (!mounted) return;
+    if (!await _changeTool(EditTool.none) || !mounted) return;
     final XFile? picked;
     try {
       picked = await ImagePicker().pickImage(source: ImageSource.gallery);
@@ -1377,8 +1434,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
   }
 
   Future<void> _openSignatures() async {
-    await _changeTool(EditTool.none);
-    if (!mounted) return;
+    if (!await _changeTool(EditTool.none) || !mounted) return;
     final Uint8List? png = await SignatureSheet.show(context);
     if (png != null && mounted) await _startPlacement(png, isSignature: true);
   }
@@ -1387,11 +1443,17 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     Uint8List bytes, {
     bool isSignature = false,
   }) async {
-    final ImmutableBuffer buffer = await ImmutableBuffer.fromUint8List(bytes);
-    final ImageDescriptor descriptor = await ImageDescriptor.encoded(buffer);
-    final double aspect = descriptor.width / descriptor.height;
-    descriptor.dispose();
-    buffer.dispose();
+    final double aspect;
+    try {
+      final ImmutableBuffer buffer = await ImmutableBuffer.fromUint8List(bytes);
+      final ImageDescriptor descriptor = await ImageDescriptor.encoded(buffer);
+      aspect = descriptor.width / descriptor.height;
+      descriptor.dispose();
+      buffer.dispose();
+    } catch (_) {
+      _showMessage('This image could not be read.');
+      return;
+    }
     if (!mounted) return;
 
     final double maxWidth = _viewportWidth * (isSignature ? 0.5 : 0.7);
@@ -1489,7 +1551,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _rectToPdfSpace(pageIndex, display),
       counterTurns: turns,
     );
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     if (result.isSuccess) _placement = null;
     _handleResult(result, p.isSignature ? 'Signature added' : 'Image added');
   }
@@ -1504,8 +1566,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     if (pageCount == 0) return;
     // Any tool holding unmapped work must be flushed first: jumping pages
     // moves the viewer transform the pending strokes were captured against.
-    await _changeTool(EditTool.none);
-    if (!mounted) return;
+    if (!await _changeTool(EditTool.none) || !mounted) return;
     await PageThumbnails.show(
       context,
       path: _currentFile.path,
@@ -1537,7 +1598,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _currentFile,
       specs,
     );
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     _handleResult(result, 'Pages updated');
     if (result.isSuccess) {
       // Covered lines are remembered by page index, which the new order
@@ -1698,11 +1759,12 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     } else if (choice == 'replace') {
       // Into the documents directory with the other history files, so it
       // lives as long as they do rather than as long as the outbox.
-      final Directory directory = await getApplicationDocumentsDirectory();
-      final File copy = await result.file.copy(
-        '${directory.path}/edited_${DateTime.now().microsecondsSinceEpoch}.pdf',
+      final File? copy = await _runBusy(
+        'Replacing',
+        () async => result.file.copy((await _newWorkingCopy()).path),
       );
-      if (!mounted) return;
+      if (copy == null) return;
+      if (!mounted) return _dropLate(copy);
       _swapDocument(copy, addToHistory: true);
       await _savePdf();
     }
@@ -1763,13 +1825,13 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _isLoading = true;
       _busyLabel = label;
     });
-    final Uint8List font = (await DocumentImport.loadFonts()).regular;
     final PdfEditResult result = await PdfService.edit(
       _currentFile,
       label.toLowerCase(),
-      (bytes) => render(bytes, font),
+      (bytes) async =>
+          render(bytes, (await DocumentImport.loadFonts()).regular),
     );
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     _handleResult(result, done, undoable: !_editMode);
   }
 
@@ -1945,12 +2007,12 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       );
       return;
     }
-    final Directory directory = await getApplicationDocumentsDirectory();
-    final File file = File(
-      '${directory.path}/edited_${DateTime.now().microsecondsSinceEpoch}.pdf',
+    final File? file = await _runBusy(
+      'Recognising text',
+      () async => (await _newWorkingCopy()).writeAsBytes(bytes, flush: true),
     );
-    await file.writeAsBytes(bytes, flush: true);
-    if (!mounted) return;
+    if (file == null) return;
+    if (!mounted) return _dropLate(file);
     _handleResult(
       PdfEditResult.success(file),
       'Recognised text on ${outcome.recognisedPages} '
@@ -2202,10 +2264,12 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
 
   // --- Tools -----------------------------------------------------------------
 
-  Future<void> _changeTool(EditTool newTool) async {
+  /// Switches to [newTool], or away from it when it is already the one.
+  /// Returns false when that could not be done without losing something.
+  Future<bool> _changeTool(EditTool newTool) async {
     if (_activeTool == newTool) newTool = EditTool.none;
     // Every tool reads the file, not the viewer.
-    if (!await _flushViewer() || !mounted) return;
+    if (!await _flushViewer() || !mounted) return false;
 
     // Flush anything drawn with the tool being left behind. If the flush
     // fails the work is still pending, and switching away would hide its
@@ -2217,14 +2281,14 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
         !_isPen(newTool) &&
         _pendingDrawStrokes.isNotEmpty) {
       await _commitPendingDrawStrokes();
-      if (_pendingDrawStrokes.isNotEmpty) return;
+      if (_pendingDrawStrokes.isNotEmpty) return false;
     } else if (_isMarkup(_activeTool) &&
         !_isMarkup(newTool) &&
         _pendingHighlights.isNotEmpty) {
       await _commitPendingHighlights();
-      if (_pendingHighlights.isNotEmpty) return;
+      if (_pendingHighlights.isNotEmpty) return false;
     }
-    if (!mounted) return;
+    if (!mounted) return false;
     setState(() {
       _activeTool = newTool;
       _currentDrawing = [];
@@ -2246,6 +2310,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     _syncOverlayTicker();
     if (newTool == EditTool.editText) _loadTextBoxes();
     if (newTool == EditTool.eraser) _loadMarks();
+    return true;
   }
 
   // --- Notes and the eraser --------------------------------------------------
@@ -2260,7 +2325,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       pagePoint,
       text,
     );
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     _handleResult(result, 'Note added');
   }
 
@@ -2327,7 +2392,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _currentFile,
       best,
     );
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     _handleResult(result, '${best.type.label} removed');
   }
 
@@ -2440,7 +2505,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
         byPage[pageIndex]!,
       ),
     );
-    if (!mounted) return;
+    if (!mounted) return _dropLate(result.file);
     _handleResult(
       result,
       switch (kind) {
@@ -2454,6 +2519,11 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
 
   void _onDrawEnd() {
     final PdfPageGeometry? geometry = _geometry;
+    // A pen put down and lifted is a dot; the other tools need a drag.
+    if (_currentDrawing.length == 1 &&
+        (_activeTool == EditTool.draw || _activeTool == EditTool.marker)) {
+      _currentDrawing.add(_currentDrawing.first);
+    }
     final bool hadStroke = _currentDrawing.length > 1;
     if (!hadStroke || geometry == null) {
       setState(() => _currentDrawing = []);
@@ -2466,10 +2536,6 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
     }
 
     final List<Offset> screenPoints = List<Offset>.of(_currentDrawing);
-    final List<Offset> scenePoints = screenPoints
-        .map(geometry.toScene)
-        .toList(growable: false);
-
     setState(() {
       if (_isPen(_activeTool)) {
         // Resolve against the page under the first point so a stroke that
@@ -2479,23 +2545,26 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
         final double pageTop = geometry.sceneTopFor(pageIndex);
         final Size pageSize = geometry.pageSizes[pageIndex];
 
-        final List<Offset> pagePoints = scenePoints
-            .map((scene) {
-              final Offset displayPoint = Offset(
+        final List<Offset> displayPoints = screenPoints
+            .map((point) {
+              final Offset scene = geometry.toScene(point);
+              return Offset(
                 (scene.dx / scale).clamp(0.0, pageSize.width),
                 ((scene.dy - pageTop) / scale).clamp(0.0, pageSize.height),
               );
-              return _toPdfSpace(pageIndex, displayPoint);
             })
+            .toList(growable: false);
+        final List<Offset> pagePoints = displayPoints
+            .map((point) => _toPdfSpace(pageIndex, point))
             .toList(growable: false);
 
         final bool shape = _activeTool == EditTool.shape;
         _pendingDrawStrokes.add(
           _PendingStroke(
             // A shape is its two ends; the wobble between them is not kept.
-            scenePoints: shape
-                ? [scenePoints.first, scenePoints.last]
-                : scenePoints,
+            displayPoints: shape
+                ? [displayPoints.first, displayPoints.last]
+                : displayPoints,
             pagePoints: shape
                 ? [pagePoints.first, pagePoints.last]
                 : pagePoints,
@@ -2512,10 +2581,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
         final PdfPageRect mapped = geometry.resolveRect(screenBounds);
         _pendingHighlights.add(
           _PendingHighlight(
-            sceneBounds: Rect.fromPoints(
-              geometry.toScene(screenBounds.topLeft),
-              geometry.toScene(screenBounds.bottomRight),
-            ),
+            displayBounds: mapped.bounds,
             pageBounds: _rectToPdfSpace(mapped.pageIndex, mapped.bounds),
             pageIndex: mapped.pageIndex,
             color: _markupColors[kind]!,
@@ -2599,6 +2665,9 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
       _swallowPop = false;
       return;
     }
+    // A write takes a moment, and what it writes belongs to where the user
+    // is now. Reading out of the document can be walked away from.
+    if (_isLoading && (_busyLabel == null || _editMode)) return;
     if (_placement != null) {
       setState(() => _placement = null);
       return;
@@ -2871,7 +2940,9 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
         // append to history and silently undo the undo.
         IconButton(
           icon: const Icon(Icons.undo_rounded),
-          onPressed: (!_isLoading && _historyIndex > 0) ? _undo : null,
+          onPressed: (!_isLoading && (_historyIndex > 0 || _viewerDirty))
+              ? _undo
+              : null,
           tooltip: 'Undo',
         ),
         IconButton(
@@ -2981,6 +3052,13 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
         ignoring: _panMode,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
+          // From where the finger went down, not from where it had moved far
+          // enough to count as a drag, or every stroke loses its start.
+          dragStartBehavior: DragStartBehavior.down,
+          onTapUp: (details) {
+            _currentDrawing = [details.localPosition];
+            _onDrawEnd();
+          },
           onPanStart: (details) =>
               setState(() => _currentDrawing = [details.localPosition]),
           onPanUpdate: (details) =>
@@ -2998,8 +3076,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen>
               markupColor: _markupColors[_markupKindOf(_activeTool)]!,
               strokes: _pendingDrawStrokes,
               highlights: _pendingHighlights,
-              controller: _pdfViewerController,
-              topInset: () => _geometry?.topInset ?? 0,
+              geometry: () => _geometry,
               repaint: _overlayTick,
             ),
           ),
@@ -4074,14 +4151,11 @@ class _DrawingPainter extends CustomPainter {
 
   /// Reads the viewer's current transform at paint time.
   ///
-  /// Pending work is held in scene space, so the projection has to be the live
+  /// Pending work is held in page space, so the projection has to be the live
   /// one rather than whatever it was when this painter was constructed —
-  /// otherwise the preview slides off the page as soon as the user pans.
-  final PdfViewerController controller;
-
-  /// How far the viewer has pushed a short document down to centre it, in
-  /// scene units; read at paint time for the same reason.
-  final double Function() topInset;
+  /// otherwise the preview slides off the page as soon as the user pans. Null
+  /// while the document is loading and there is no page to draw on.
+  final PdfPageGeometry? Function() geometry;
 
   _DrawingPainter({
     required this.points,
@@ -4092,23 +4166,23 @@ class _DrawingPainter extends CustomPainter {
     required this.markupColor,
     required this.strokes,
     required this.highlights,
-    required this.controller,
-    required this.topInset,
+    required this.geometry,
     required Listenable repaint,
   }) : super(repaint: repaint);
 
   @override
   void paint(Canvas canvas, Size size) {
-    final double zoom = controller.zoomLevel;
-    final Offset scroll = controller.scrollOffset - Offset(0, topInset());
-    Offset toScreen(Offset scene) => (scene - scroll) * zoom;
+    final PdfPageGeometry? view = geometry();
+    if (view == null) return;
+    final double zoom = view.zoom;
 
     for (final h in highlights) {
+      final Rect scene = view.pageRectToScene(h.pageIndex, h.displayBounds);
       _drawMarkup(
         canvas,
         Rect.fromPoints(
-          toScreen(h.sceneBounds.topLeft),
-          toScreen(h.sceneBounds.bottomRight),
+          view.toScreen(scene.topLeft),
+          view.toScreen(scene.bottomRight),
         ),
         h.color,
         h.kind,
@@ -4117,34 +4191,50 @@ class _DrawingPainter extends CustomPainter {
     }
 
     for (final stroke in strokes) {
-      final List<Offset> screen = stroke.scenePoints
-          .map(toScreen)
-          .toList(growable: false);
+      // A pen's width is in points on the page, so it grows with the page:
+      // by how much that was enlarged to fill the screen, and by the zoom.
+      final double scale = view.fitScaleFor(stroke.pageIndex);
+      final Offset origin = view.toScreen(
+        Offset(0, view.sceneTopFor(stroke.pageIndex)),
+      );
+      final List<Offset> screen = [
+        for (final Offset p in stroke.displayPoints) origin + p * scale * zoom,
+      ];
       final Color color = stroke.color.withValues(alpha: stroke.opacity);
-      // Zoom the preview's thickness too, or a stroke drawn zoomed in
-      // visibly changes weight the moment it is committed.
-      final double width = stroke.width * zoom;
       final ShapeKind? shape = stroke.shape;
       if (shape != null) {
-        _drawShape(canvas, shape, screen.first, screen.last, color, width);
+        _drawShape(
+          canvas,
+          shape,
+          screen.first,
+          screen.last,
+          color,
+          stroke.width,
+          scale * zoom,
+        );
       } else {
-        _drawPolyline(canvas, screen, color, width);
+        _drawPolyline(canvas, screen, color, stroke.width * scale * zoom);
       }
     }
 
     if (points.isEmpty) return;
 
-    if (tool == EditTool.draw || tool == EditTool.marker) {
-      _drawPolyline(canvas, points, drawColor, drawWidth);
-    } else if (tool == EditTool.shape) {
-      _drawShape(
-        canvas,
-        shapeKind,
-        points.first,
-        points.last,
-        drawColor,
-        drawWidth,
-      );
+    if (_PdfEditorScreenState._isPen(tool)) {
+      final double scale =
+          view.fitScaleFor(view.resolve(points.first).pageIndex) * zoom;
+      if (tool == EditTool.shape) {
+        _drawShape(
+          canvas,
+          shapeKind,
+          points.first,
+          points.last,
+          drawColor,
+          drawWidth,
+          scale,
+        );
+      } else {
+        _drawPolyline(canvas, points, drawColor, drawWidth * scale);
+      }
     } else if (_PdfEditorScreenState._isMarkup(tool)) {
       final Rect bounds = _PdfEditorScreenState._boundsOf(points);
       final MarkupKind kind = _PdfEditorScreenState._markupKindOf(tool);
@@ -4186,6 +4276,8 @@ class _DrawingPainter extends CustomPainter {
     }
   }
 
+  /// As `PdfAnnotations.addShapes` writes it. [width] is in points, of which
+  /// [scale] pixels show each.
   static void _drawShape(
     Canvas canvas,
     ShapeKind kind,
@@ -4193,12 +4285,13 @@ class _DrawingPainter extends CustomPainter {
     Offset to,
     Color color,
     double width,
+    double scale,
   ) {
     final Paint paint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..color = color
-      ..strokeWidth = width;
+      ..strokeWidth = width * scale;
     switch (kind) {
       case ShapeKind.rectangle:
         canvas.drawRect(Rect.fromPoints(from, to), paint);
@@ -4207,12 +4300,12 @@ class _DrawingPainter extends CustomPainter {
       case ShapeKind.line:
         canvas.drawLine(from, to, paint);
       case ShapeKind.arrow:
-        canvas.drawLine(from, to, paint);
         final double length = (to - from).distance;
         if (length < 1) return;
         final Offset along = (to - from) / length;
         final Offset across = Offset(-along.dy, along.dx);
-        final double head = math.max(9, width * 4);
+        final double head = math.min(length, math.max(9, width * 4) * scale);
+        canvas.drawLine(from, to - along * head * 0.6, paint);
         final Offset base = to - along * head;
         canvas.drawPath(
           Path()

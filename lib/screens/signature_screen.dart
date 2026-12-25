@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 
 import '../services/signature_store.dart';
@@ -47,7 +48,11 @@ class _SignatureSheetState extends State<SignatureSheet> {
       ),
     );
     if (png == null || !mounted) return;
-    await SignatureStore.save(png);
+    try {
+      await SignatureStore.save(png);
+    } catch (_) {
+      // Not kept for next time, but still the signature that was asked for.
+    }
     if (mounted) Navigator.of(context).pop(png);
   }
 
@@ -109,7 +114,14 @@ class _SignatureSheetState extends State<SignatureSheet> {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () async {
-          final Uint8List bytes = await file.readAsBytes();
+          final Uint8List bytes;
+          try {
+            bytes = await file.readAsBytes();
+          } catch (_) {
+            // Gone since the list was made.
+            await _refresh();
+            return;
+          }
           if (mounted) Navigator.of(context).pop(bytes);
         },
         child: Stack(
@@ -248,6 +260,11 @@ class _SignaturePadScreenState extends State<SignaturePadScreen> {
     });
   }
 
+  void _start(Offset at) {
+    if (_saving) return;
+    setState(() => _strokes.add(_Stroke([at], _color, _width)));
+  }
+
   Future<void> _save() async {
     if (_strokes.isEmpty) return;
     setState(() => _saving = true);
@@ -255,6 +272,12 @@ class _SignaturePadScreenState extends State<SignaturePadScreen> {
       final Uint8List? png = await _renderPng();
       if (!mounted) return;
       Navigator.of(context).pop(png);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not keep the signature: $e')),
+        );
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -322,14 +345,16 @@ class _SignaturePadScreenState extends State<SignaturePadScreen> {
                   child: ColoredBox(
                     color: Colors.white,
                     child: GestureDetector(
-                      onPanStart: (d) => setState(
-                        () => _strokes.add(
-                          _Stroke([d.localPosition], _color, _width),
-                        ),
-                      ),
-                      onPanUpdate: (d) => setState(
-                        () => _strokes.last.points.add(d.localPosition),
-                      ),
+                      // From where the pen went down, and a tap is a dot: the
+                      // one on an i is part of the signature.
+                      dragStartBehavior: DragStartBehavior.down,
+                      onTapUp: (d) => _start(d.localPosition),
+                      onPanStart: (d) => _start(d.localPosition),
+                      onPanUpdate: (d) {
+                        // Undo or Clear may be pressed in mid-stroke.
+                        if (_strokes.isEmpty) return;
+                        setState(() => _strokes.last.points.add(d.localPosition));
+                      },
                       child: CustomPaint(
                         painter: _SignaturePainter(_strokes),
                         child: Stack(

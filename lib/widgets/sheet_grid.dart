@@ -46,16 +46,51 @@ class SheetMetrics {
     );
   }
 
+  /// As much of a merged [block] as the grid has on it. A file may merge a
+  /// million rows, and selecting them all means formatting them all.
+  static CellRange shown(Sheet sheet, CellRange block) => CellRange(
+    block.top,
+    block.left,
+    math.min(
+      block.bottom,
+      math.max(block.top, math.max(60, sheet.usedRows + _spareRows) - 1),
+    ),
+    math.min(
+      block.right,
+      math.max(block.left, math.max(26, sheet.usedCols + _spareCols) - 1),
+    ),
+  );
+
   /// A width in characters is seven pixels each, plus five of padding.
   static double widthOf(Sheet sheet, int col) {
     final double chars = sheet.colWidths[col] ?? sheet.defaultColWidth;
-    return chars <= 0 ? 0 : (chars * 7 + 5).roundToDouble();
+    return chars <= 0 ? 0 : (math.min(chars, 255) * 7 + 5).roundToDouble();
   }
 
   /// A height in points, at 96 pixels to the inch.
   static double heightOf(Sheet sheet, int row) {
     final double points = sheet.rowHeights[row] ?? sheet.defaultRowHeight;
-    return points <= 0 ? 0 : (points * 96 / 72).roundToDouble();
+    return points <= 0 ? 0 : (math.min(points, 409) * 96 / 72).roundToDouble();
+  }
+
+  /// The same sheet with nothing held in place that would leave less than a
+  /// quarter of [view] to scroll in. Three wide columns frozen on a desktop
+  /// screen can be more than a phone is across, and the rest of the sheet
+  /// would be out of reach.
+  SheetMetrics fitting(Size view, double zoom) {
+    if (view.isEmpty) return this;
+    final bool cols =
+        (headerWidth + frozenWidth) * zoom <= view.width * 0.75;
+    final bool rows =
+        (headerHeight + frozenHeight) * zoom <= view.height * 0.75;
+    return cols && rows
+        ? this
+        : SheetMetrics._(
+            colLeft,
+            rowTop,
+            rows ? frozenRows : 0,
+            cols ? frozenCols : 0,
+          );
   }
 
   int get cols => colLeft.length - 1;
@@ -182,7 +217,41 @@ class SheetGridState extends State<SheetGrid>
       _metrics = SheetMetrics.of(_sheet);
       _metricsFor = key;
     }
-    return _metrics!;
+    return _metrics!.fitting(_viewport, _zoom);
+  }
+
+  /// [range] made larger until it cuts through no merged block.
+  CellRange _whole(CellRange range) {
+    CellRange now = range;
+    bool grew = true;
+    while (grew) {
+      grew = false;
+      for (final CellRange m in _sheet.merges) {
+        if (m.top > now.bottom ||
+            m.bottom < now.top ||
+            m.left > now.right ||
+            m.right < now.left) {
+          continue;
+        }
+        final CellRange next = CellRange(
+          math.min(now.top, m.top),
+          math.min(now.left, m.left),
+          math.max(now.bottom, m.bottom),
+          math.max(now.right, m.right),
+        );
+        grew = grew || next != now;
+        now = next;
+      }
+    }
+    final CellRange shown = SheetMetrics.shown(_sheet, now);
+    // What was asked for itself is always kept: a tall screen shows more
+    // rows than the sheet calls for.
+    return CellRange(
+      shown.top,
+      shown.left,
+      math.max(shown.bottom, range.bottom),
+      math.max(shown.right, range.right),
+    );
   }
 
   Offset _clamp(Offset scroll) {
@@ -237,7 +306,6 @@ class SheetGridState extends State<SheetGrid>
     final (int, int)? hit = _cellAt(local);
     if (hit == null) return;
     final (int row, int col) = hit;
-    final SheetMetrics m = metrics;
     if (row < 0) {
       // A column header: the whole column, as far as the sheet goes.
       final int last = math.max(0, _sheet.usedRows - 1);
@@ -252,22 +320,14 @@ class SheetGridState extends State<SheetGrid>
     // A tap anywhere in a merged block is a tap on the block.
     final CellRange merge =
         _sheet.mergeAt(row, col) ?? CellRange(row, col, row, col);
-    if (widget.selection.isSingle &&
+    final CellRange block = SheetMetrics.shown(_sheet, merge);
+    if ((widget.selection.isSingle || widget.selection == block) &&
         widget.anchorRow == merge.top &&
         widget.anchorCol == merge.left) {
       widget.onEdit();
       return;
     }
-    widget.onSelect(
-      CellRange(
-        merge.top,
-        merge.left,
-        math.min(merge.bottom, m.rows - 1),
-        math.min(merge.right, m.cols - 1),
-      ),
-      merge.top,
-      merge.left,
-    );
+    widget.onSelect(block, merge.top, merge.left);
   }
 
   /// Scrolls just far enough to bring a cell fully into view.
@@ -349,23 +409,25 @@ class SheetGridState extends State<SheetGrid>
           onLongPressStart: (details) {
             final (int, int)? hit = _cellAt(details.localPosition);
             if (hit == null || hit.$1 < 0 || hit.$2 < 0) return;
-            _dragFrom = hit;
-            widget.onSelect(
+            // Within a merged block only its first cell can hold anything.
+            final CellRange block = _whole(
               CellRange(hit.$1, hit.$2, hit.$1, hit.$2),
-              hit.$1,
-              hit.$2,
             );
+            _dragFrom = (block.top, block.left);
+            widget.onSelect(block, block.top, block.left);
           },
           onLongPressMoveUpdate: (details) {
             final (int, int)? from = _dragFrom;
             final (int, int)? hit = _cellAt(details.localPosition);
             if (from == null || hit == null || hit.$1 < 0 || hit.$2 < 0) return;
             widget.onSelect(
-              CellRange(
-                math.min(from.$1, hit.$1),
-                math.min(from.$2, hit.$2),
-                math.max(from.$1, hit.$1),
-                math.max(from.$2, hit.$2),
+              _whole(
+                CellRange(
+                  math.min(from.$1, hit.$1),
+                  math.min(from.$2, hit.$2),
+                  math.max(from.$1, hit.$1),
+                  math.max(from.$2, hit.$2),
+                ),
               ),
               from.$1,
               from.$2,
@@ -518,7 +580,6 @@ class _GridPainter extends CustomPainter {
     }
 
     // A merged block is one cell: paper over the lines inside it.
-    final Set<int> covered = {};
     for (final CellRange merge in sheet.merges) {
       if (merge.bottom < firstRow ||
           merge.top > lastRow ||
@@ -533,11 +594,6 @@ class _GridPainter extends CustomPainter {
         rect.deflate(0.5),
         Paint()..color = fill == null ? _paper : Color(fill),
       );
-      for (int r = merge.top; r <= merge.bottom; r++) {
-        for (int c = merge.left; c <= merge.right; c++) {
-          if (r != merge.top || c != merge.left) covered.add((r << 20) | c);
-        }
-      }
       _paintCell(canvas, merge.top, merge.left, rect, rect);
     }
 
@@ -546,7 +602,6 @@ class _GridPainter extends CustomPainter {
       if (cells == null) continue;
       for (int c = firstCol; c <= lastCol; c++) {
         if (!cells.containsKey(c)) continue;
-        if (covered.contains((r << 20) | c)) continue;
         if (sheet.mergeAt(r, c) != null) continue; // Painted above.
         final Rect rect = _onScreen(m.cellRect(r, c), origin);
         if (rect.width <= 0 || rect.height <= 0) continue;

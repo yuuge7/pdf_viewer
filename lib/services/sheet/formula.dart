@@ -36,13 +36,29 @@ class UnsupportedFormula implements Exception {
 }
 
 /// A block of cells handed to a function.
+///
+/// [rows] stops where the sheet does: `A1:A1048576` is a million blanks
+/// that nobody should have to walk. [height] and [width] are still those of
+/// the block as written.
 class RangeValue {
   final List<List<Object?>> rows;
-  const RangeValue(this.rows);
+  final int height;
+  final int width;
+
+  RangeValue(this.rows, {int? height, int? width})
+    : height = height ?? rows.length,
+      width = width ?? (rows.isEmpty ? 0 : rows.first.length);
 
   Iterable<Object?> get cells => rows.expand((r) => r);
-  int get height => rows.length;
-  int get width => rows.isEmpty ? 0 : rows.first.length;
+
+  /// The value [row] down and [col] across from the block's corner; blank
+  /// past the end of the sheet.
+  Object? at(int row, int col) =>
+      row < rows.length && col < rows[row].length ? rows[row][col] : null;
+
+  /// How many blank cells [rows] leaves out.
+  int get beyond =>
+      height * width - rows.fold<int>(0, (sum, row) => sum + row.length);
 }
 
 /// Where a formula reads its cells from.
@@ -101,15 +117,23 @@ class RefToken {
     return out.toString();
   }
 
+  /// Whether [name] can stand before a `!` without quotes. One that reads as
+  /// a cell itself — a sheet called `Q1`, or `R1C1` — cannot.
+  static bool _plainSheetName(String name) =>
+      RegExp(r'^[A-Za-z_][A-Za-z0-9_.]*$').hasMatch(name) &&
+      !RegExp(r'^[A-Za-z]{1,3}\d+$').hasMatch(name) &&
+      !RegExp(
+        r'^(?:R\d*(?:C\d*)?|C\d*|TRUE|FALSE)$',
+        caseSensitive: false,
+      ).hasMatch(name);
+
   /// As it is written in a formula.
   String get text {
     final StringBuffer out = StringBuffer();
     final String? name = sheet;
     if (name != null) {
       out.write(
-        RegExp(r'^[A-Za-z_][A-Za-z0-9_.]*$').hasMatch(name)
-            ? name
-            : "'${name.replaceAll("'", "''")}'",
+        _plainSheetName(name) ? name : "'${name.replaceAll("'", "''")}'",
       );
       out.write('!');
     }
@@ -230,24 +254,71 @@ class _Call extends _Node {
 /// understood and evaluates to an error.
 class Formula {
   static final RegExp _refPattern = RegExp(
-    r"^(?:(?:'((?:[^']|'')+)'|([A-Za-z_][A-Za-z0-9_.]*))!)?"
+    r"^(?:(?:'((?:[^']|'')+)'|([\p{L}_][\p{L}\p{N}_.]*))!)?"
     r'(?:'
     r'(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?::(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7}))?'
     r'|(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})'
     r'|(\$?)(\d{1,7}):(\$?)(\d{1,7})'
     r')',
+    unicode: true,
   );
   static final RegExp _numberPattern = RegExp(
     r'^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?',
   );
-  static final RegExp _namePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_.]*');
+  static final RegExp _namePattern = RegExp(
+    r'^[\p{L}_][\p{L}\p{N}_.]*',
+    unicode: true,
+  );
+  static final RegExp _afterRef = RegExp(r'[\p{L}\p{N}_.(!]', unicode: true);
+
+  /// A sheet name and the `!` after it, as in `[1]Sheet1!A1` once the
+  /// bracket is behind.
+  static final RegExp _sheetPrefix = RegExp(
+    r"^(?:'(?:[^']|'')+'|[\p{L}_][\p{L}\p{N}_.]*)!",
+    unicode: true,
+  );
   static final RegExp _errorPattern = RegExp(
     r'^#(?:DIV/0!|VALUE!|REF!|NAME\?|N/A|NUM!|NULL!)',
   );
 
-  static List<_Token> _tokenize(String source) {
+  /// Breaks [source] up.
+  ///
+  /// With [lenient], what this engine does not read — table references,
+  /// array constants, names of other sheets — is stepped over instead of
+  /// refused. That is for rewriting: a formula too clever to evaluate still
+  /// has to follow its cells when rows are inserted above them.
+  static List<_Token> _tokenize(String source, {bool lenient = false}) {
     final List<_Token> tokens = [];
     int i = 0;
+
+    /// The end of the bracketed group that opens at [from].
+    int closing(int from) {
+      int depth = 0;
+      for (int j = from; j < source.length; j++) {
+        final String ch = source[j];
+        if (ch == "'" && j + 1 < source.length) {
+          j++; // Escapes the character after it.
+        } else if (ch == '[') {
+          depth++;
+        } else if (ch == ']' && --depth == 0) {
+          return j + 1;
+        }
+      }
+      return source.length;
+    }
+
+    /// The end of a reference into another file, or across several sheets:
+    /// not one that moves with the cells here.
+    int foreign(int from) {
+      final String rest = source.substring(from);
+      final RegExpMatch? ref = _refPattern.firstMatch(rest);
+      if (ref != null && (ref.group(1) ?? ref.group(2)) != null) {
+        return from + ref.end;
+      }
+      final RegExpMatch? prefix = _sheetPrefix.firstMatch(rest);
+      return prefix == null ? from : from + prefix.end;
+    }
+
     while (i < source.length) {
       final String ch = source[i];
       if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
@@ -321,6 +392,25 @@ class Formula {
         tokens.add(_Token(_T.op, ch, i, i + 1));
       } else if ('+-*/^&%'.contains(ch)) {
         tokens.add(_Token(_T.op, ch, i, i + 1));
+      } else if (lenient) {
+        if (ch == '[') {
+          i = foreign(closing(i));
+          continue;
+        }
+        if (ch == ':' &&
+            tokens.isNotEmpty &&
+            tokens.last.type == _T.name &&
+            tokens.last.end == i) {
+          i = foreign(i + 1);
+          continue;
+        }
+        if (ch == "'") {
+          final RegExpMatch? prefix = _sheetPrefix.firstMatch(rest);
+          if (prefix != null) {
+            i += prefix.end;
+            continue;
+          }
+        }
       } else {
         throw UnsupportedFormula('unexpected "$ch"');
       }
@@ -332,9 +422,7 @@ class Formula {
   /// A reference must not run straight into more name: `A1B` and `SUM1(`
   /// are names, not the cell A1 followed by something.
   static bool _isRefBoundary(String rest, int end) {
-    if (end >= rest.length) return true;
-    final String next = rest[end];
-    return !RegExp(r'[A-Za-z0-9_.(]').hasMatch(next);
+    return end >= rest.length || _afterRef.matchAsPrefix(rest, end) == null;
   }
 
   static RefToken? _refFrom(RegExpMatch m) {
@@ -415,7 +503,7 @@ class Formula {
   ) {
     final List<_Token> tokens;
     try {
-      tokens = _tokenize(formula);
+      tokens = _tokenize(formula, lenient: true);
     } on UnsupportedFormula {
       return formula;
     }
@@ -453,6 +541,9 @@ class Formula {
     });
   }
 
+  static const int _maxRows = 1048576;
+  static const int _maxCols = 16384;
+
   /// [formula] after [count] rows (or columns, with [columns]) were inserted
   /// before [index], or removed from it when [count] is negative.
   ///
@@ -467,15 +558,21 @@ class Formula {
     required bool columns,
   }) {
     return rewriteRefs(formula, (ref) {
-      if ((ref.sheet ?? ownSheet) != sheet) return null;
+      if ((ref.sheet ?? ownSheet).toLowerCase() != sheet.toLowerCase()) {
+        return null;
+      }
       final int a = columns ? ref.col1 : ref.row1;
       final int b = columns ? ref.col2 : ref.row2;
       if (a < 0) return null; // Whole rows when shifting columns, and so on.
-      int first = a;
-      int last = b;
+      int first = math.min(a, b);
+      int last = math.max(a, b);
       if (count > 0) {
         if (first >= index) first += count;
         if (last >= index) last += count;
+        // What is pushed off the end of the sheet is gone.
+        final int limit = columns ? _maxCols : _maxRows;
+        if (first >= limit) return SheetError.ref.code;
+        if (last >= limit) last = limit - 1;
       } else {
         final int removed = -count;
         final int end = index + removed; // First index that survives.
@@ -491,12 +588,12 @@ class Formula {
           first = close(first, isEnd: false);
           last = first;
         } else {
-          first = close(a, isEnd: false);
-          last = close(b, isEnd: true);
+          first = close(first, isEnd: false);
+          last = close(last, isEnd: true);
           if (last < first) return SheetError.ref.code;
         }
       }
-      if (first == a && last == b) return null;
+      if (first == math.min(a, b) && last == math.max(a, b)) return null;
       return (columns
               ? ref.copyWith(col1: first, col2: last)
               : ref.copyWith(row1: first, row2: last))
@@ -546,15 +643,76 @@ class Formula {
     return result;
   }
 
+  /// [formula] as the one reference it consists of, or null when it is
+  /// anything more than that.
+  static RefToken? asReference(String formula) {
+    try {
+      final List<_Token> tokens = _tokenize(formula);
+      return tokens.length == 1 ? tokens.single.ref : null;
+    } on UnsupportedFormula {
+      return null;
+    }
+  }
+
   /// Every cell [formula] reads, for telling which formulas an edit touches.
   static List<RefToken> references(String formula) {
     try {
-      return [
+      final List<RefToken> refs = [
         for (final _Token token in _tokenize(formula))
           if (token.type == _T.ref) token.ref!,
       ];
+      if (_mayWiden.hasMatch(formula)) _widened(_parse(formula), refs);
+      return refs;
     } on UnsupportedFormula {
       return const [];
+    }
+  }
+
+  static final RegExp _mayWiden = RegExp(
+    r'\b(SUM|AVERAGE)IF\s*\(',
+    caseSensitive: false,
+  );
+
+  /// Adds to [out] the cells SUMIF and AVERAGEIF read past the range they
+  /// were given to add up. See [_Functions._sized].
+  static void _widened(_Node node, List<RefToken> out) {
+    switch (node) {
+      case _Unary(:final operand):
+        _widened(operand, out);
+      case _Binary(:final left, :final right):
+        _widened(left, out);
+        _widened(right, out);
+      case _Call(:final name, :final args):
+        for (final _Node arg in args) {
+          _widened(arg, out);
+        }
+        if (!const {'SUMIF', 'AVERAGEIF'}.contains(name.toUpperCase()) ||
+            args.length < 3) {
+          return;
+        }
+        if ((args[0], args[2]) case (
+          _Ref(ref: final RefToken tested),
+          _Ref(ref: final RefToken summed),
+        ) when !summed.wholeColumns && !summed.wholeRows) {
+          final int top = math.min(summed.row1, summed.row2);
+          final int left = math.min(summed.col1, summed.col2);
+          out.add(
+            RefToken(
+              sheet: summed.sheet,
+              row1: tested.wholeColumns ? -1 : top,
+              col1: tested.wholeRows ? -1 : left,
+              row2: tested.wholeColumns
+                  ? -1
+                  : top + (tested.row2 - tested.row1).abs(),
+              col2: tested.wholeRows
+                  ? -1
+                  : left + (tested.col2 - tested.col1).abs(),
+              isRange: true,
+            ),
+          );
+        }
+      case _Literal() || _Ref():
+        break;
     }
   }
 }
@@ -700,6 +858,12 @@ class _Evaluator {
   _Evaluator(this.context);
 
   Object? eval(_Node node) {
+    final Object? result = _eval(node);
+    // Too big to hold, or no number at all: neither can go in a cell.
+    return result is double && !result.isFinite ? SheetError.num : result;
+  }
+
+  Object? _eval(_Node node) {
     switch (node) {
       case _Literal(:final value):
         return value;
@@ -707,7 +871,8 @@ class _Evaluator {
         return _resolve(ref);
       case _Unary(:final op, :final operand):
         final Object? value = scalar(eval(operand));
-        if (value is SheetError) return value;
+        // `=+A1` is how some people start every formula; it changes nothing.
+        if (value is SheetError || op == '+') return value;
         final Object n = number(value);
         if (n is SheetError) return n;
         final double x = n as double;
@@ -741,20 +906,39 @@ class _Evaluator {
     if (!ref.isRange) return context.cellValue(ref.sheet, row1, col1);
     final int top = math.min(row1, row2), bottom = math.max(row1, row2);
     final int left = math.min(col1, col2), right = math.max(col1, col2);
-    return RangeValue([
-      for (int r = top; r <= bottom; r++)
-        [for (int c = left; c <= right; c++) context.cellValue(ref.sheet, r, c)],
-    ]);
+    int lastRow = bottom, lastCol = right;
+    if ((bottom - top + 1) * (right - left + 1) > _clipAbove) {
+      final (int rows, int cols) = context.extent(ref.sheet);
+      lastRow = math.min(bottom, math.max(top, rows - 1));
+      lastCol = math.min(right, math.max(left, cols - 1));
+    }
+    return RangeValue(
+      [
+        for (int r = top; r <= lastRow; r++)
+          [
+            for (int c = left; c <= lastCol; c++)
+              context.cellValue(ref.sheet, r, c),
+          ],
+      ],
+      height: bottom - top + 1,
+      width: right - left + 1,
+    );
   }
 
-  /// One value where one is wanted: the first cell of a range.
+  /// Ranges of more cells than this are read only as far as the sheet goes.
+  static const int _clipAbove = 256;
+
+  /// One value where one is wanted.
+  ///
+  /// A block of several is an array calculation, which this engine does not
+  /// do; answering for its first cell would be a wrong number that looks
+  /// like a right one.
   static Object? scalar(Object? value) {
-    if (value is RangeValue) {
-      return value.rows.isEmpty || value.rows.first.isEmpty
-          ? null
-          : value.rows.first.first;
+    if (value is! RangeValue) return value;
+    if (value.height * value.width != 1) {
+      throw const UnsupportedFormula('array calculation');
     }
-    return value;
+    return value.at(0, 0);
   }
 
   /// A `double`, or the [SheetError] that stands in the way.
@@ -768,12 +952,13 @@ class _Evaluator {
       final String trimmed = value.trim();
       if (trimmed.isEmpty) return 0.0;
       final double? parsed = double.tryParse(trimmed);
-      if (parsed != null) return parsed;
+      // "NaN" and "Infinity" parse, but are words like any other here.
+      if (parsed != null && parsed.isFinite) return parsed;
       if (trimmed.endsWith('%')) {
         final double? percent = double.tryParse(
           trimmed.substring(0, trimmed.length - 1),
         );
-        if (percent != null) return percent / 100;
+        if (percent != null && percent.isFinite) return percent / 100;
       }
     }
     return SheetError.value;
@@ -835,14 +1020,16 @@ class _Evaluator {
     throw UnsupportedFormula('operator $op');
   }
 
+  /// Numbers, then text, then booleans.
+  static int rank(Object? v) => v is bool
+      ? 2
+      : v is String
+      ? 1
+      : 0;
+
   /// Orders two values as a spreadsheet does: numbers before text before
   /// booleans, text without regard to case, a blank as zero or as "".
   static int compare(Object? a, Object? b) {
-    int rank(Object? v) => v is bool
-        ? 2
-        : v is String
-        ? 1
-        : 0;
     if (a == null && b is String) a = '';
     if (b == null && a is String) b = '';
     if (a == null && b is bool) a = false;
@@ -867,7 +1054,7 @@ String formatGeneral(double value) {
     return value.toInt().toString();
   }
   final double magnitude = value.abs();
-  if (magnitude >= 1e11 || magnitude < 1e-9) {
+  if (magnitude >= 1e11 || magnitude < 1e-6) {
     String text = value.toStringAsExponential(5);
     // 1.50000e+21 reads as 1.5E+21.
     text = text.replaceFirstMapped(
@@ -888,14 +1075,16 @@ String formatGeneral(double value) {
 typedef _Function = Object? Function(_Evaluator e, List<_Node> args);
 
 class _Functions {
-  /// Every number in [values], ranges opened up. Text and blanks inside a
-  /// range are skipped; a text argument given directly must be a number.
+  /// Every number in [values], ranges opened up. Text and blanks in cells
+  /// are skipped, whether the cells come as a range or one by one; a text
+  /// argument given directly must be a number.
   static Object _numbers(_Evaluator e, List<_Node> args) {
     final List<double> out = [];
     for (final _Node arg in args) {
       final Object? value = e.eval(arg);
-      if (value is RangeValue) {
-        for (final Object? cell in value.cells) {
+      if (value is RangeValue || arg is _Ref) {
+        for (final Object? cell
+            in value is RangeValue ? value.cells : [value]) {
           if (cell is SheetError) return cell;
           if (cell is num) out.add(cell.toDouble());
         }
@@ -946,13 +1135,14 @@ class _Functions {
       final String operand = match?.group(2) ?? criterion;
       final double? n = double.tryParse(operand.trim());
       final Object target = n ?? operand;
-      if (n == null && (op == '=' || op == '<>') && operand.contains('*')) {
-        final RegExp wild = RegExp(
-          '^${operand.split('*').map(RegExp.escape).join('.*')}\$',
-          caseSensitive: false,
-        );
+      if (n == null &&
+          (op == '=' || op == '<>') &&
+          operand.contains(RegExp('[*?~]'))) {
+        final RegExp wild = _wildcard(operand);
+        // Only text can match a pattern: "*" means any text at all, not any
+        // number, nor a blank.
         return (cell) =>
-            wild.hasMatch(_Evaluator.text(cell)) == (op == '=');
+            (cell is String && wild.hasMatch(cell)) == (op == '=');
       }
       return (cell) {
         if (cell is SheetError) return false;
@@ -976,7 +1166,38 @@ class _Functions {
         _Evaluator.compare(cell, criterion) == 0;
   }
 
+  /// `*` for any run of characters, `?` for any one, `~` before either to
+  /// mean the character itself.
+  static RegExp _wildcard(String pattern) {
+    final StringBuffer out = StringBuffer('^');
+    for (int i = 0; i < pattern.length; i++) {
+      final String ch = pattern[i];
+      if (ch == '~' &&
+          i + 1 < pattern.length &&
+          '*?~'.contains(pattern[i + 1])) {
+        out.write(RegExp.escape(pattern[++i]));
+      } else {
+        out.write(switch (ch) {
+          '*' => '.*',
+          '?' => '.',
+          _ => RegExp.escape(ch),
+        });
+      }
+    }
+    out.write(r'$');
+    return RegExp(out.toString(), caseSensitive: false, dotAll: true);
+  }
+
   static const int _epoch = 25569; // 1970-01-01 as a day number.
+
+  /// 31 December 9999, the last day a spreadsheet knows.
+  static const int _lastDay = 2958465;
+
+  static _Function _datePart(int Function(DateTime date) part) => _math(
+    (x) => x < 0 || x >= _lastDay + 1
+        ? SheetError.num
+        : part(_date(x)).toDouble(),
+  );
 
   static double _serial(DateTime date) =>
       date.millisecondsSinceEpoch / 86400000 +
@@ -998,7 +1219,21 @@ class _Functions {
     ),
     'MIN': _aggregate((v) => v.isEmpty ? 0.0 : v.reduce(math.min)),
     'MAX': _aggregate((v) => v.isEmpty ? 0.0 : v.reduce(math.max)),
-    'COUNT': _aggregate((v) => v.length.toDouble()),
+    'COUNT': (e, args) {
+      // Counts what is a number and passes over the rest, errors included.
+      int count = 0;
+      for (final _Node arg in args) {
+        final Object? value = e.eval(arg);
+        if (value is RangeValue) {
+          count += value.cells.whereType<num>().length;
+        } else if (arg is _Ref) {
+          if (value is num) count++;
+        } else if (value != null && _Evaluator.number(value) is! SheetError) {
+          count++;
+        }
+      }
+      return count.toDouble();
+    },
     'MEDIAN': _aggregate((v) {
       if (v.isEmpty) return SheetError.num;
       final List<double> sorted = [...v]..sort();
@@ -1021,10 +1256,9 @@ class _Functions {
     },
     'COUNTBLANK': (e, args) {
       final Object? value = args.isEmpty ? null : e.eval(args[0]);
-      if (value is! RangeValue) return value == null ? 1.0 : 0.0;
-      return value.cells
-          .where((c) => c == null || c == '')
-          .length
+      if (value is! RangeValue) return value == null || value == '' ? 1.0 : 0.0;
+      return (value.cells.where((c) => c == null || c == '').length +
+              value.beyond)
           .toDouble();
     },
     'IF': (e, args) {
@@ -1153,17 +1387,21 @@ class _Functions {
       if (y is SheetError) return y;
       if (m is SheetError) return m;
       if (d is SheetError) return d;
-      final DateTime date = DateTime.utc(
-        (y as double).toInt(),
-        (m as double).toInt(),
-        (d as double).toInt(),
-      );
-      return (date.millisecondsSinceEpoch / 86400000 + _epoch)
+      int year = (y as double).toInt();
+      if (year < 0 || year > 9999) return SheetError.num;
+      // Years count from 1900: DATE(26,1,1) is in 1926.
+      if (year < 1900) year += 1900;
+      if ((m as double).abs() > 1e5 || (d as double).abs() > 1e7) {
+        return SheetError.num;
+      }
+      final DateTime date = DateTime.utc(year, m.toInt(), d.toInt());
+      final double serial = (date.millisecondsSinceEpoch / 86400000 + _epoch)
           .roundToDouble();
+      return serial < 0 || serial > _lastDay ? SheetError.num : serial;
     },
-    'YEAR': _math((x) => _date(x).year.toDouble()),
-    'MONTH': _math((x) => _date(x).month.toDouble()),
-    'DAY': _math((x) => _date(x).day.toDouble()),
+    'YEAR': _datePart((date) => date.year),
+    'MONTH': _datePart((date) => date.month),
+    'DAY': _datePart((date) => date.day),
     'SUMIF': (e, args) => _conditional(e, args, sum: true),
     'COUNTIF': (e, args) => _conditional(e, args, sum: false),
     'AVERAGEIF': (e, args) => _conditional(e, args, sum: true, average: true),
@@ -1184,15 +1422,20 @@ class _Functions {
         approximate = t == true;
       }
       List<Object?>? best;
+      Object? pick(List<Object?> row) =>
+          index < row.length ? row[index] : null;
       for (final List<Object?> row in table.rows) {
         final Object? first = row.first;
         if (first == null || first is SheetError) continue;
+        // A number is only ever looked for among numbers, so the heading
+        // over a column of them does not end the search.
+        if (_Evaluator.rank(first) != _Evaluator.rank(key)) continue;
         final int order = _Evaluator.compare(first, key);
-        if (order == 0) return row[index];
-        if (approximate && order < 0) best = row;
+        if (order == 0 && !approximate) return pick(row);
+        if (approximate && order <= 0) best = row;
         if (approximate && order > 0) break;
       }
-      return best == null ? SheetError.na : best[index];
+      return best == null ? SheetError.na : pick(best);
     },
   };
 
@@ -1213,8 +1456,13 @@ class _Functions {
     final Object x = _num(e, args, 0), digits = _num(e, args, 1, 0);
     if (x is SheetError) return x;
     if (digits is SheetError) return digits;
-    final double scale = math.pow(10, (digits as double).toInt()).toDouble();
+    final double scale = math
+        .pow(10.0, (digits as double).toInt().clamp(-400, 400))
+        .toDouble();
+    if (scale == 0) return 0.0;
     final double scaled = (x as double) * scale;
+    // More places than the number has: there is nothing to round away.
+    if (!scaled.isFinite) return x;
     // A hair of slack, so 2.675 held as 2.67499999 still rounds as written.
     final double slack = scaled.abs() * 1e-12;
     final double magnitude = switch (mode) {
@@ -1223,6 +1471,27 @@ class _Functions {
       _ => (scaled.abs() + 0.5 + slack).floorToDouble(),
     };
     return magnitude * scaled.sign / scale;
+  }
+
+  /// The range to add up in SUMIF, as large as the one that is [tested]: only
+  /// its first cell matters, and `SUMIF(A1:A9,">5",B1)` adds up B1:B9.
+  static _Node _sized(_Node node, RangeValue tested) {
+    if (node is! _Ref || node.ref.wholeColumns || node.ref.wholeRows) {
+      return node;
+    }
+    final RefToken ref = node.ref;
+    final int top = math.min(ref.row1, ref.row2);
+    final int left = math.min(ref.col1, ref.col2);
+    return _Ref(
+      RefToken(
+        sheet: ref.sheet,
+        row1: top,
+        col1: left,
+        row2: top + tested.height - 1,
+        col2: left + tested.width - 1,
+        isRange: true,
+      ),
+    );
   }
 
   static Object? _conditional(
@@ -1235,28 +1504,43 @@ class _Functions {
     final Object? range = e.eval(args[0]);
     final Object? criterion = _one(e, args, 1);
     if (criterion is SheetError) return criterion;
-    final List<Object?> tested = range is RangeValue
-        ? range.cells.toList()
-        : [range];
-    List<Object?> summed = tested;
-    if (sum && args.length > 2) {
-      final Object? other = e.eval(args[2]);
-      summed = other is RangeValue ? other.cells.toList() : [other];
-    }
+    RangeValue block(Object? value) => value is RangeValue
+        ? value
+        : RangeValue([
+            [value],
+          ]);
+    final RangeValue tested = block(range);
+    // Paired up by position within each block, not by running count: the two
+    // may stop at different places.
+    final RangeValue summed = sum && args.length > 2
+        ? block(e.eval(_sized(args[2], tested)))
+        : tested;
     final bool Function(Object?) passes = _criterion(criterion);
     double total = 0;
     int count = 0;
-    for (int i = 0; i < tested.length; i++) {
-      if (!passes(tested[i])) continue;
-      if (!sum) {
-        count++;
-        continue;
+    final bool blanksPass = tested.beyond > 0 && passes(null);
+    if (!sum && blanksPass) count += tested.beyond;
+    final int rows = sum && blanksPass
+        ? math.min(tested.height, math.max(tested.rows.length, summed.rows.length))
+        : tested.rows.length;
+    for (int r = 0; r < rows; r++) {
+      int cols = r < tested.rows.length ? tested.rows[r].length : 0;
+      // Blanks past what was read count too, where there is something to add.
+      if (sum && blanksPass && r < summed.rows.length) {
+        cols = math.min(tested.width, math.max(cols, summed.rows[r].length));
       }
-      final Object? value = i < summed.length ? summed[i] : null;
-      if (value is SheetError) return value;
-      if (value is num) {
-        total += value;
-        count++;
+      for (int c = 0; c < cols; c++) {
+        if (!passes(tested.at(r, c))) continue;
+        if (!sum) {
+          count++;
+          continue;
+        }
+        final Object? value = summed.at(r, c);
+        if (value is SheetError) return value;
+        if (value is num) {
+          total += value;
+          count++;
+        }
       }
     }
     if (!sum) return count.toDouble();

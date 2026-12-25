@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'formula.dart';
 
 /// Shows a number the way a cell's format code says to.
@@ -53,6 +55,34 @@ class NumberFormat {
   /// Whether [code] shows its number as a date or a time.
   static bool isDate(String code) => _compile(code).isDate;
 
+  /// Whether [code] is the "Text" format, under which a cell holds what was
+  /// typed and nothing is made of it.
+  static bool isText(String code) => code.trim() == '@';
+
+  /// Whether [code] puts the month before the day the American way, as in
+  /// `mm/dd/yyyy`. Year first is the international order, and a format with
+  /// no day in it says nothing about where one would go.
+  static bool isMonthFirst(String code) {
+    final List<_Part> section = _compile(code).sections.first;
+    bool month = false;
+    for (int i = 0; i < section.length; i++) {
+      if (section[i].kind != _K.date) continue;
+      final String token = section[i].text.toLowerCase();
+      // `ddd` and `dddd` are the day of the week.
+      if (token.startsWith('d') && token.length < 3) return month;
+      if (token.startsWith('y') && !month) return false;
+      if (token.startsWith('m') && !_isMinutes(section, i)) month = true;
+    }
+    return false;
+  }
+
+  /// The last day a spreadsheet knows, 31 December 9999.
+  static const int _lastDay = 2958465;
+
+  /// Digits and decimals past these are noise, and the formatting calls
+  /// refuse them.
+  static const int _maxDecimals = 20;
+
   /// [value] as [code] shows it. [date1904] is the workbook's date system.
   static String format(double value, String code, {bool date1904 = false}) {
     final _Compiled compiled = _compile(code);
@@ -67,7 +97,20 @@ class NumberFormat {
       section = sections[2];
     }
     if (section.any((p) => p.kind == _K.date)) {
+      // No such day: before the calendar starts, or after it ends.
+      if (value < 0 || value >= _lastDay + 1) return formatGeneral(value);
       return _formatDate(value, section, date1904);
+    }
+    if (section.any((p) => p.kind == _K.general)) {
+      return section
+          .map(
+            (p) => switch (p.kind) {
+              _K.general => formatGeneral(shown),
+              _K.text => p.text,
+              _ => '',
+            },
+          )
+          .join();
     }
     if (!section.any((p) => p.kind == _K.digits)) {
       // Nothing but text, as in "Paid"; or a pattern not read here.
@@ -93,7 +136,10 @@ class NumberFormat {
     if (exponentAt >= 0) {
       final String mantissa = digits.substring(0, exponentAt);
       final int decimals = mantissa.contains('.')
-          ? mantissa.split('.').last.replaceAll(RegExp('[^0#?]'), '').length
+          ? math.min(
+              _maxDecimals,
+              mantissa.split('.').last.replaceAll(RegExp('[^0#?]'), '').length,
+            )
           : 0;
       final List<String> parts = number
           .toStringAsExponential(decimals)
@@ -119,11 +165,16 @@ class NumberFormat {
           .replaceFirst(RegExp(r',+$'), '')
           .contains(',');
       final int minWhole = whole.replaceAll(RegExp('[^0]'), '').length;
-      final int maxDecimals = fraction.replaceAll(RegExp('[^0#?]'), '').length;
+      final int maxDecimals = math.min(
+        _maxDecimals,
+        fraction.replaceAll(RegExp('[^0#?]'), '').length,
+      );
       final int minDecimals = fraction.replaceAll(RegExp('[^0]'), '').length;
 
       final bool negative = number < 0;
-      String fixed = number.abs().toStringAsFixed(maxDecimals);
+      // Past 1e21 the digits stop being written out at all.
+      if (number.abs() >= 1e21) return formatGeneral(value);
+      String fixed = _fixed(number.abs(), maxDecimals);
       String wholeText = fixed;
       String fractionText = '';
       final int dot = fixed.indexOf('.');
@@ -156,11 +207,39 @@ class NumberFormat {
           out.write('%');
         case _K.text:
           out.write(part.text);
-        case _K.date:
+        case _K.date || _K.general:
           break;
       }
     }
     return out.toString();
+  }
+
+  /// [value] to [decimals] places, halves going up as people expect: 1.005,
+  /// held as 1.00499999999999989, is 1.01 in a spreadsheet.
+  static String _fixed(double value, int decimals) {
+    if (decimals >= 15 || value.abs() >= 1e15) {
+      return value.toStringAsFixed(decimals);
+    }
+    // Rounded from the fifteen digits a spreadsheet goes by, as text, since
+    // no arithmetic on the number itself can be trusted with its last digit.
+    final String digits = value.abs().toStringAsPrecision(15);
+    if (digits.contains('e')) return value.toStringAsFixed(decimals);
+    final int dot = digits.indexOf('.');
+    final String whole = dot < 0 ? digits : digits.substring(0, dot);
+    final String fraction = dot < 0 ? '' : digits.substring(dot + 1);
+    final String kept = fraction.length > decimals
+        ? fraction.substring(0, decimals)
+        : fraction.padRight(decimals, '0');
+    // Fifteen digits and fourteen decimals are more than an int holds.
+    BigInt scaled = BigInt.parse('$whole$kept');
+    if (fraction.length > decimals &&
+        fraction.codeUnitAt(decimals) >= 0x35 /* 5 */) {
+      scaled += BigInt.one;
+    }
+    final String all = '$scaled'.padLeft(decimals + 1, '0');
+    final int at = all.length - decimals;
+    return '${value < 0 ? '-' : ''}${all.substring(0, at)}'
+        '${decimals == 0 ? '' : '.${all.substring(at)}'}';
   }
 
   static String _group(String digits) {
@@ -199,7 +278,9 @@ class NumberFormat {
   }
 
   static String _formatDate(double value, List<_Part> section, bool date1904) {
-    final DateTime date = dateOf(value, date1904: date1904);
+    // To the second, once: 59.6 seconds are a minute to every part, or none.
+    final int seconds = (value * 86400).round();
+    final DateTime date = dateOf(seconds / 86400, date1904: date1904);
     final bool twelveHour = section.any(
       (p) => p.kind == _K.date && p.text.toUpperCase().contains('A'),
     );
@@ -240,8 +321,14 @@ class NumberFormat {
           int hour = date.hour;
           if (twelveHour) hour = hour % 12 == 0 ? 12 : hour % 12;
           out.write(token.length == 2 ? two(hour) : hour);
-        case '[h]' || '[hh]':
-          out.write((value * 24).floor());
+        // Running totals: hours past 24, minutes past 60.
+        case '[h]' || '[hh]' || '[m]' || '[mm]' || '[s]' || '[ss]':
+          final int total = switch (token[1]) {
+            'h' => seconds ~/ 3600,
+            'm' => seconds ~/ 60,
+            _ => seconds,
+          };
+          out.write(token.length == 4 ? two(total) : total);
         case 'ss':
           out.write(two(date.second));
         case 's':
@@ -272,7 +359,7 @@ class NumberFormat {
   }
 }
 
-enum _K { digits, percent, text, date }
+enum _K { digits, percent, text, date, general }
 
 class _Part {
   final _K kind;
@@ -296,7 +383,7 @@ class _Compiled {
   });
 
   static final RegExp _dateToken = RegExp(
-    r'^(\[hh?\]|yyyy|yyy|yy|y|mmmmm|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s|AM/PM|A/P)',
+    r'^(yyyy|yyy|yy|y|mmmmm|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s|AM/PM|A/P)',
     caseSensitive: false,
   );
 
@@ -322,7 +409,12 @@ class _Compiled {
       final String ch = code[i];
       if (ch == ';') {
         sections.add([]);
+        sawDigits = false;
         i++;
+      } else if (code.length - i >= 7 &&
+          code.substring(i, i + 7).toLowerCase() == 'general') {
+        sections.last.add(const _Part(_K.general, ''));
+        i += 7;
       } else if (ch == '"') {
         final int end = code.indexOf('"', i + 1);
         if (end < 0) {
@@ -348,7 +440,7 @@ class _Compiled {
         }
         final String inner = code.substring(i + 1, end);
         final String lower = inner.toLowerCase();
-        if (lower == 'h' || lower == 'hh') {
+        if (const {'h', 'hh', 'm', 'mm', 's', 'ss'}.contains(lower)) {
           sections.last.add(_Part(_K.date, '[$lower]'));
           sawDate = true;
         } else if (inner.startsWith(r'$')) {
@@ -361,7 +453,8 @@ class _Compiled {
         // Colours ([Red]) and anything else in brackets show nothing.
         i = end + 1;
       } else if (ch == '@') {
-        text('');
+        // Where the text goes; a number there shows as it is.
+        sections.last.add(const _Part(_K.general, ''));
         i++;
       } else if ('0#?'.contains(ch) || (ch == '.' && sawDigits) ||
           (ch == '.' && i + 1 < code.length && '0#?'.contains(code[i + 1]))) {

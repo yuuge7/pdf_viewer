@@ -55,6 +55,10 @@ class _HomeScreenState extends State<HomeScreen> {
   /// its way in, for the same reason.
   bool _isImporting = false;
 
+  /// True while a file that just arrived is being looked at, before it is
+  /// known which of the two it will be.
+  bool _isReceiving = false;
+
   @override
   void initState() {
     super.initState();
@@ -78,9 +82,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _openIncoming(IncomingDocument incoming) async {
-    if (!mounted || _isEditorOpen || _isImporting) return;
+    if (!mounted) return;
     final DocumentRef ref = incoming.ref;
+    if (_isEditorOpen || _isImporting || _isReceiving) {
+      // Whoever sent it is waiting to see it, so say why it does not appear.
+      _showMessage(
+        'Finish with the open document first, then open "${ref.name}" again.',
+      );
+      return;
+    }
     ImportKind kind;
+    _isReceiving = true;
     try {
       kind = await DocumentImport.kindOf(
         ref.file,
@@ -90,6 +102,8 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (_) {
       // Unreadable; let the viewer be the one to say so.
       kind = ImportKind.pdf;
+    } finally {
+      _isReceiving = false;
     }
     if (!mounted) return;
     if (kind != ImportKind.pdf) {
@@ -199,34 +213,38 @@ class _HomeScreenState extends State<HomeScreen> {
   /// the user did not ask for, so it needs saying.
   Future<T> _withProgress<T>(String label, Future<T> Function() task) async {
     final NavigatorState navigator = Navigator.of(context, rootNavigator: true);
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (_) => PopScope(
-          canPop: false,
-          child: AlertDialog(
-            content: Row(
-              children: [
-                const CircularProgressIndicator(),
-                const SizedBox(width: 24),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+    final DialogRoute<void> dialog = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(width: 24),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
     );
+    unawaited(navigator.push(dialog));
     try {
       return await task();
     } finally {
-      navigator.pop();
+      // This dialog and no other: something may have opened over it since.
+      if (dialog.isCurrent) {
+        navigator.pop();
+      } else if (dialog.isActive) {
+        navigator.removeRoute(dialog);
+      }
     }
   }
 
@@ -580,6 +598,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 file: resolved.file,
               );
           }
+        } catch (e) {
+          _showMessage('Could not open "${ref.name}": $e');
         } finally {
           if (mounted) setState(() => _isLoading = false);
         }

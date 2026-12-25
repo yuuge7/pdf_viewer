@@ -153,12 +153,18 @@ class _TextExtractScreenState extends State<TextExtractScreen> {
   }
 
   Future<void> _save() async {
-    final Directory outbox = await PdfTools.newOutbox();
-    final String name = PdfTools.safeFileName(
-      PdfTools.baseNameOf(widget.documentName),
-    );
-    final File out = File('${outbox.path}/$name.txt');
-    await out.writeAsString(_allText, flush: true);
+    final File out;
+    try {
+      final Directory outbox = await PdfTools.newOutbox();
+      final String name = PdfTools.safeFileName(
+        PdfTools.baseNameOf(widget.documentName),
+      );
+      out = File('${outbox.path}/$name.txt');
+      await out.writeAsString(_allText, flush: true);
+    } catch (e) {
+      _message('Could not save the text: $e');
+      return;
+    }
     if (!mounted) return;
     await ExportSheet.show(
       context,

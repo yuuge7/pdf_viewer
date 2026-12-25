@@ -6,7 +6,14 @@
         android:maxSdkVersion="32"/>
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28"/>
+    <!-- No backup: what the app keeps is the user's signatures and the working
+         copies of documents they opened, protected ones among them, and none
+         of that should leave the device without being asked for. The list of
+         recent files is worth nothing elsewhere anyway, since the grants
+         behind it stay here. -->
     <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="ProPDF Studio"
         android:name="${applicationName}"
         android:icon="@mipmap/launcher_icon">

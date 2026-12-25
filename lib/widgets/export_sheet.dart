@@ -19,12 +19,16 @@ class ExportSheet extends StatefulWidget {
   final String title;
   final String? note;
 
+  /// Called once the files have reached somewhere outside the app.
+  final VoidCallback? onExported;
+
   const ExportSheet({
     super.key,
     required this.files,
     required this.mimeType,
     required this.title,
     this.note,
+    this.onExported,
   });
 
   static Future<DocumentRef?> show(
@@ -33,6 +37,7 @@ class ExportSheet extends StatefulWidget {
     required String mimeType,
     required String title,
     String? note,
+    VoidCallback? onExported,
   }) {
     return showModalBottomSheet<DocumentRef>(
       context: context,
@@ -43,6 +48,7 @@ class ExportSheet extends StatefulWidget {
         mimeType: mimeType,
         title: title,
         note: note,
+        onExported: onExported,
       ),
     );
   }
@@ -105,6 +111,7 @@ class _ExportSheetState extends State<ExportSheet> {
         file,
       );
       if (saved == null) return;
+      widget.onExported?.call();
       // A lasting grant was taken on it; recording it is what stops the
       // grant from leaking.
       await RecentDocuments.add(saved);
@@ -118,6 +125,7 @@ class _ExportSheetState extends State<ExportSheet> {
       widget.mimeType,
     );
     if (uri == null) return;
+    widget.onExported?.call();
     _say(
       'Saved ${_nameOf(file)}',
       action: SnackBarAction(
@@ -141,6 +149,7 @@ class _ExportSheetState extends State<ExportSheet> {
       target,
     );
     if (written == null) return; // Cancelled at the folder picker.
+    if (written == widget.files.length) widget.onExported?.call();
     final String where = switch (target) {
       ExportTarget.gallery => 'Pictures/ProPDF Studio',
       ExportTarget.downloads => 'Download/ProPDF Studio',
@@ -155,7 +164,7 @@ class _ExportSheetState extends State<ExportSheet> {
   });
 
   Future<void> _share() => _run(() async {
-    await SharePlus.instance.share(
+    final ShareResult result = await SharePlus.instance.share(
       ShareParams(
         files: [
           for (final File file in widget.files)
@@ -163,6 +172,7 @@ class _ExportSheetState extends State<ExportSheet> {
         ],
       ),
     );
+    if (result.status == ShareResultStatus.success) widget.onExported?.call();
   });
 
   @override

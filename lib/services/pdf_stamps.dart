@@ -154,30 +154,6 @@ class PdfStamps {
       (_channel(color.g) << 8) |
       _channel(color.b);
 
-  /// Maps displayed coordinates onto the page's own, so that what is drawn
-  /// next reads upright on a `/Rotate`d page. Returns the displayed size.
-  ///
-  /// The caller owns the `save`/`restore` around it.
-  static Size _enterDisplaySpace(PdfGraphics graphics, PdfPage page) {
-    final Size own = page.size;
-    switch (page.rotation.index) {
-      case 1:
-        graphics.translateTransform(0, own.height);
-        graphics.rotateTransform(-90);
-        return own.flipped;
-      case 2:
-        graphics.translateTransform(own.width, own.height);
-        graphics.rotateTransform(180);
-        return own;
-      case 3:
-        graphics.translateTransform(own.width, 0);
-        graphics.rotateTransform(90);
-        return own.flipped;
-      default:
-        return own;
-    }
-  }
-
   static List<int> _pagesOf(PdfDocument document, List<int>? pages) {
     final int count = document.pages.count;
     if (pages == null) return [for (int i = 0; i < count; i++) i];
@@ -219,7 +195,7 @@ class PdfStamps {
           final PdfPage page = document.pages[index];
           final PdfGraphics graphics = page.graphics;
           graphics.save();
-          final Size display = _enterDisplaySpace(graphics, page);
+          final Size display = PdfService.enterDisplaySpace(graphics, page);
           graphics.setTransparency(opacity);
 
           double size = fixedSize;
@@ -308,7 +284,7 @@ class PdfStamps {
           final String label = style.format(startAt + n, total);
           final double width = face.measure(label, size);
           graphics.save();
-          final Size display = _enterDisplaySpace(graphics, page);
+          final Size display = PdfService.enterDisplaySpace(graphics, page);
           final double x = switch (position.column) {
             0 => margin,
             1 => (display.width - width) / 2,
@@ -497,7 +473,7 @@ class PdfStamps {
           final PdfPage page = document.pages[entry.key];
           final PdfGraphics graphics = page.graphics;
           graphics.save();
-          _enterDisplaySpace(graphics, page);
+          PdfService.enterDisplaySpace(graphics, page);
           graphics.setTransparency(0);
           for (final TextLayerLine line in entry.value) {
             final String text = face.drawable(line.text).trim();

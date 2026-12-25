@@ -1,6 +1,7 @@
 import 'package:xml/xml.dart';
 
 import 'number_format.dart';
+import 'xlsx_package.dart';
 
 enum HAlign { general, left, center, right }
 
@@ -92,17 +93,6 @@ class StyleChange {
   String get _key => '$bold|$italic|$underline|$color|$fill|$hAlign|$numFmt';
 }
 
-Iterable<XmlElement> _kids(XmlElement parent, String local) =>
-    parent.childElements.where((e) => e.name.local == local);
-
-XmlElement? _kid(XmlElement? parent, String local) {
-  if (parent == null) return null;
-  for (final XmlElement e in parent.childElements) {
-    if (e.name.local == local) return e;
-  }
-  return null;
-}
-
 bool _flag(XmlElement? e) {
   if (e == null) return false;
   final String? val = e.getAttribute('val');
@@ -143,6 +133,7 @@ class StyleBook {
   /// [theme] is the twelve theme colours in the order formats index them:
   /// light 1, dark 1, light 2, dark 2, six accents, two link colours.
   StyleBook(this.xml, {this._theme = defaultTheme}) {
+    useMainNamespace(xml.rootElement);
     _resolveAll();
   }
 
@@ -169,8 +160,8 @@ class StyleBook {
   XmlElement get _root => xml.rootElement;
 
   List<XmlElement> _list(String container, String item) {
-    final XmlElement? parent = _kid(_root, container);
-    return parent == null ? const [] : _kids(parent, item).toList();
+    final XmlElement? parent = kid(_root, container);
+    return parent == null ? const [] : kids(parent, item).toList();
   }
 
   void _resolveAll() {
@@ -200,20 +191,20 @@ class StyleBook {
     T? pick<T>(List<T> list, int i) => i >= 0 && i < list.length ? list[i] : null;
 
     final XmlElement? font = pick(fonts, index('fontId'));
-    final XmlElement? fill = _kid(pick(fills, index('fillId')), 'patternFill');
+    final XmlElement? fill = kid(pick(fills, index('fillId')), 'patternFill');
     final XmlElement? border = pick(borders, index('borderId'));
-    final XmlElement? alignment = _kid(xf, 'alignment');
+    final XmlElement? alignment = kid(xf, 'alignment');
     final int numFmtId = index('numFmtId');
 
     int? fillColor;
     final String pattern = fill?.getAttribute('patternType') ?? 'none';
     if (fill != null && pattern != 'none') {
       // A solid fill keeps its colour in fgColor, of all places.
-      fillColor = colorOf(_kid(fill, 'fgColor')) ?? colorOf(_kid(fill, 'bgColor'));
+      fillColor = colorOf(kid(fill, 'fgColor')) ?? colorOf(kid(fill, 'bgColor'));
     }
 
     CellBorder? edge(String side) {
-      final XmlElement? e = _kid(border, side);
+      final XmlElement? e = kid(border, side);
       final String? style = e?.getAttribute('style');
       if (e == null || style == null || style == 'none') return null;
       final double width = switch (style) {
@@ -224,20 +215,20 @@ class StyleBook {
       };
       return CellBorder(
         width,
-        colorOf(_kid(e, 'color')) ?? 0xFF000000,
+        colorOf(kid(e, 'color')) ?? 0xFF000000,
         dashed: style.toLowerCase().contains('dash') || style == 'dotted',
       );
     }
 
     return CellStyle(
-      bold: _flag(_kid(font, 'b')),
-      italic: _flag(_kid(font, 'i')),
-      underline: _flag(_kid(font, 'u')),
-      strike: _flag(_kid(font, 'strike')),
+      bold: _flag(kid(font, 'b')),
+      italic: _flag(kid(font, 'i')),
+      underline: _flag(kid(font, 'u')),
+      strike: _flag(kid(font, 'strike')),
       fontSize:
-          double.tryParse(_kid(font, 'sz')?.getAttribute('val') ?? '') ?? 11,
-      fontName: _kid(font, 'name')?.getAttribute('val'),
-      color: colorOf(_kid(font, 'color')),
+          double.tryParse(kid(font, 'sz')?.getAttribute('val') ?? '') ?? 11,
+      fontName: kid(font, 'name')?.getAttribute('val'),
+      color: colorOf(kid(font, 'color')),
       fill: fillColor,
       hAlign: switch (alignment?.getAttribute('horizontal')) {
         'left' => HAlign.left,
@@ -329,7 +320,7 @@ class StyleBook {
       (argb | 0xFF000000).toRadixString(16).toUpperCase().padLeft(8, '0');
 
   XmlElement _container(String name, {required List<String> before}) {
-    final XmlElement? existing = _kid(_root, name);
+    final XmlElement? existing = kid(_root, name);
     if (existing != null) return existing;
     final XmlElement created = XmlElement(XmlName.parts(name));
     // The schema fixes the order of the lists; a new one goes in its place.
@@ -362,7 +353,7 @@ class StyleBook {
     final XmlElement cellXfs = _container('cellXfs', before: const [
       'cellStyles', 'dxfs', 'tableStyles', 'colors', 'extLst', //
     ]);
-    final List<XmlElement> xfs = _kids(cellXfs, 'xf').toList();
+    final List<XmlElement> xfs = kids(cellXfs, 'xf').toList();
     final XmlElement xf = base >= 0 && base < xfs.length
         ? xfs[base].copy()
         : XmlElement(XmlName.parts('xf'), [
@@ -380,9 +371,9 @@ class StyleBook {
       final XmlElement fonts = _container('fonts', before: const [
         'fills', 'borders', 'cellStyleXfs', 'cellXfs', //
       ]);
-      final List<XmlElement> all = _kids(fonts, 'font').toList();
+      final List<XmlElement> all = kids(fonts, 'font').toList();
       final int fontId = int.tryParse(xf.getAttribute('fontId') ?? '') ?? 0;
-      final XmlElement font = fontId < all.length
+      final XmlElement font = fontId >= 0 && fontId < all.length
           ? all[fontId].copy()
           : XmlElement(XmlName.parts('font'));
       void toggle(String name, bool? on) {
@@ -459,7 +450,7 @@ class StyleBook {
 
     final HAlign? hAlign = change.hAlign;
     if (hAlign != null) {
-      XmlElement? alignment = _kid(xf, 'alignment');
+      XmlElement? alignment = kid(xf, 'alignment');
       if (alignment == null) {
         alignment = XmlElement(XmlName.parts('alignment'));
         // Before <protection>, which is the only thing that can follow.
@@ -484,7 +475,7 @@ class StyleBook {
           'fonts', 'fills', 'borders', 'cellStyleXfs', 'cellXfs', //
         ]);
         int next = 164;
-        for (final XmlElement f in _kids(numFmts, 'numFmt')) {
+        for (final XmlElement f in kids(numFmts, 'numFmt')) {
           final int existing =
               int.tryParse(f.getAttribute('numFmtId') ?? '') ?? 0;
           if (f.getAttribute('formatCode') == numFmt) id = existing;

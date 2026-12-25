@@ -8,7 +8,10 @@ import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
+import 'document_import.dart';
+import 'flow_renderer.dart';
 import 'pdf_page_geometry.dart';
+import 'pictures.dart';
 
 /// How a text-markup annotation is drawn over its rectangle.
 enum MarkupKind { highlight, underline, strikethrough }
@@ -178,48 +181,104 @@ class PdfService {
     }
   }
 
+  /// Maps displayed coordinates onto the page's own, so that what is drawn
+  /// next reads upright on a `/Rotate`d page. Returns the displayed size.
+  ///
+  /// The caller owns the `save`/`restore` around it.
+  static Size enterDisplaySpace(PdfGraphics graphics, PdfPage page) {
+    final Size own = page.size;
+    switch (page.rotation.index) {
+      case 1:
+        graphics.translateTransform(0, own.height);
+        graphics.rotateTransform(-90);
+        return own.flipped;
+      case 2:
+        graphics.translateTransform(own.width, own.height);
+        graphics.rotateTransform(180);
+        return own;
+      case 3:
+        graphics.translateTransform(own.width, 0);
+        graphics.rotateTransform(90);
+        return own.flipped;
+      default:
+        return own;
+    }
+  }
+
   // --- Pure byte-level operations -------------------------------------------
 
+  /// Whether the fonts every PDF reader has can write [text]. They hold the
+  /// letters of Western Europe and no others: no ș, no Greek, no Cyrillic.
+  static bool fitsStandardFonts(String text) => text.codeUnits.every(
+    (c) => c == 0x0A || c == 0x0D || c == 0x09 || (c >= 0x20 && c <= 0x7E) ||
+        (c >= 0xA0 && c <= 0xFF),
+  );
+
+  /// The typeface to embed for [text], or null when it needs none.
+  static Future<FlowFonts?> _fontsFor(String text) async =>
+      fitsStandardFonts(text) ? null : await DocumentImport.loadFonts();
+
   /// Draws [text] at [position] (PDF page coordinates) on [pageIndex] (0-based).
+  ///
+  /// [fonts] is embedded for text that does not [fitsStandardFonts].
   static Future<Uint8List> renderTextAnnotation(
     Uint8List bytes,
     int pageIndex,
     String text,
     Offset position,
     Color color,
-    double fontSize,
-  ) {
+    double fontSize, {
+    FlowFonts? fonts,
+  }) {
     // Decompose the colour before entering the isolate.
     final int r = _channel(color.r);
     final int g = _channel(color.g);
     final int b = _channel(color.b);
+    final Uint8List? embedded = fitsStandardFonts(text) ? null : fonts?.regular;
 
     return Isolate.run(() async {
       final PdfDocument document = PdfDocument(inputBytes: bytes);
       try {
         _requirePageInRange(document, pageIndex);
         final PdfPage page = document.pages[pageIndex];
-        final PdfFont font = PdfStandardFont(PdfFontFamily.helvetica, fontSize);
+        final (String drawn, PdfFont font) = _fontFor(
+          text,
+          fontSize,
+          PdfFontFamily.helvetica,
+          const [],
+          embedded,
+        );
 
         // Lay the text out into the space actually left on the page instead of
         // a hardcoded 500pt box, which clipped text drawn near the right edge.
         // Height is left at 0 so Syncfusion grows the box and long strings wrap
         // instead of disappearing.
-        final double available =
-            page.getClientSize().width - position.dx - _textRightMargin;
+        //
+        // Written as the page is shown: on one that is turned for display,
+        // text along the page's own axes reads up or down the screen.
+        final PdfGraphics graphics = page.graphics;
+        graphics.save();
+        final Offset shown = rotatePagePoint(
+          position,
+          page.size,
+          PdfPageTurn.values[page.rotation.index],
+        );
+        final Size space = enterDisplaySpace(graphics, page);
+        final double available = space.width - shown.dx - _textRightMargin;
         final double boxWidth = available > font.size ? available : font.size;
 
-        page.graphics.drawString(
-          text,
+        graphics.drawString(
+          drawn,
           font,
           bounds: Rect.fromLTWH(
-            position.dx,
-            position.dy - (fontSize / 2),
+            shown.dx,
+            shown.dy - (fontSize / 2),
             boxWidth,
             0,
           ),
           brush: PdfSolidBrush(PdfColor(r, g, b)),
         );
+        graphics.restore();
         return Uint8List.fromList(await document.save());
       } finally {
         document.dispose();
@@ -310,10 +369,16 @@ class PdfService {
         final PdfPage page = document.pages[pageIndex];
 
         for (final _PlainStroke stroke in plain) {
-          if (stroke.points.length < 2) continue;
+          if (stroke.points.isEmpty) continue;
 
           final List<Offset> simplified = simplifyStroke(stroke.points);
-          if (simplified.length < 2) continue;
+          // A tap: the dot of an i. A line of no length is drawn by some
+          // readers and not by others, so give it a little.
+          if (simplified.every((p) => p == simplified.first)) {
+            simplified
+              ..length = 1
+              ..add(simplified.first.translate(0.05, 0));
+          }
 
           final PdfPen pen =
               PdfPen(
@@ -398,6 +463,9 @@ class PdfService {
         for (final int pageIndex in ordered) {
           document.pages.removeAt(pageIndex);
         }
+        // A full rewrite: an incremental save leaves what was deleted in the
+        // file, for anyone to read who knows to look.
+        document.fileStructure.incrementalUpdate = false;
         return Uint8List.fromList(await document.save());
       } finally {
         document.dispose();
@@ -492,10 +560,19 @@ class PdfService {
     bool bold = false,
     bool italic = false,
     Color color = Colors.black,
+    FlowFonts? fonts,
   }) {
     final int r = _channel(color.r);
     final int g = _channel(color.g);
     final int b = _channel(color.b);
+    final Uint8List? embedded = fitsStandardFonts(text) || fonts == null
+        ? null
+        : switch ((bold, italic)) {
+            (false, false) => fonts.regular,
+            (true, false) => fonts.bold,
+            (false, true) => fonts.italic,
+            (true, true) => fonts.boldItalic,
+          };
 
     return Isolate.run(() async {
       final PdfDocument document = PdfDocument(inputBytes: bytes);
@@ -522,20 +599,7 @@ class PdfService {
           );
           if (display.width >= display.height) {
             target = display;
-            space = turns.isOdd ? unrotated.flipped : unrotated;
-            // Maps displayed coordinates onto the page's own; the inverse of
-            // the viewer's clockwise /Rotate.
-            switch (turns) {
-              case 1:
-                graphics.translateTransform(0, unrotated.height);
-                graphics.rotateTransform(-90);
-              case 2:
-                graphics.translateTransform(unrotated.width, unrotated.height);
-                graphics.rotateTransform(180);
-              case 3:
-                graphics.translateTransform(unrotated.width, 0);
-                graphics.rotateTransform(90);
-            }
+            space = enterDisplaySpace(graphics, page);
           }
         }
 
@@ -549,17 +613,19 @@ class PdfService {
             if (bold) PdfFontStyle.bold,
             if (italic) PdfFontStyle.italic,
           ];
-          final PdfFont font = PdfStandardFont(
-            _familyFor(fontName),
+          final (String drawn, PdfFont font) = _fontFor(
+            text,
             size,
-            multiStyle: styles.isEmpty ? null : styles,
+            _familyFor(fontName),
+            styles,
+            embedded,
           );
           final double available =
               space.width - target.left - _textRightMargin;
           // Extracted bounds start at the top of the glyphs, while drawString
           // positions the top of the line box, which sits a little higher.
           graphics.drawString(
-            text,
+            drawn,
             font,
             bounds: Rect.fromLTWH(
               target.left,
@@ -706,12 +772,7 @@ class PdfService {
     int maxEdge = 2400,
   }) {
     return Isolate.run(() {
-      img.Image? decoded;
-      try {
-        decoded = img.decodeImage(bytes);
-      } catch (_) {
-        decoded = null;
-      }
+      final img.Image? decoded = decodePicture(bytes);
       if (decoded == null) {
         throw const PdfEditException('This image format is not supported.');
       }
@@ -721,7 +782,7 @@ class PdfService {
             ? img.copyResize(image, width: maxEdge)
             : img.copyResize(image, height: maxEdge);
       }
-      return image.numChannels == 4
+      return image.hasAlpha
           ? img.encodePng(image)
           : img.encodeJpg(image, quality: 88);
     });
@@ -792,13 +853,14 @@ class PdfService {
     return edit(
       file,
       'add text',
-      (bytes) => renderTextAnnotation(
+      (bytes) async => renderTextAnnotation(
         bytes,
         pageIndex,
         text,
         position,
         color,
         fontSize,
+        fonts: await _fontsFor(text),
       ),
     );
   }
@@ -884,7 +946,7 @@ class PdfService {
     return edit(
       file,
       'edit the text',
-      (bytes) => renderReplaceText(
+      (bytes) async => renderReplaceText(
         bytes,
         pageIndex,
         lineBounds,
@@ -894,6 +956,7 @@ class PdfService {
         bold: bold,
         italic: italic,
         color: color,
+        fonts: await _fontsFor(text),
       ),
     );
   }
@@ -948,6 +1011,32 @@ class PdfService {
   /// Converts a 0..1 colour channel to 0..255.
   static int _channel(double value) => (value * 255.0).round().clamp(0, 255);
 
+  /// [text] as it can be drawn, and the font to draw it with: [embedded]
+  /// where there is one, a standard font otherwise.
+  static (String, PdfFont) _fontFor(
+    String text,
+    double size,
+    PdfFontFamily family,
+    List<PdfFontStyle> styles,
+    Uint8List? embedded,
+  ) {
+    if (embedded == null) {
+      return (
+        text,
+        PdfStandardFont(
+          family,
+          size,
+          multiStyle: styles.isEmpty ? null : styles,
+        ),
+      );
+    }
+    final FlowFace face = FlowFace(embedded, styles);
+    return (
+      text.split(RegExp(r'\r\n?|\n')).map(face.drawable).join('\n'),
+      PdfTrueTypeFont(embedded, size, multiStyle: styles),
+    );
+  }
+
   /// The standard font closest to an embedded one, by name. Only the three
   /// base-14 families are available without embedding a font file.
   static PdfFontFamily _familyFor(String fontName) {
@@ -971,14 +1060,7 @@ class PdfService {
   /// form `PdfBitmap` reads: PNG where there is transparency to keep (a
   /// signature), JPEG otherwise.
   static Uint8List _prepareStampImage(Uint8List bytes, int counterTurns) {
-    img.Image? decoded;
-    try {
-      decoded = img.decodeImage(bytes);
-    } catch (_) {
-      // Truncated or unrecognised data trips range errors in the decoders
-      // rather than returning null.
-      decoded = null;
-    }
+    final img.Image? decoded = decodePicture(bytes);
     if (decoded == null) {
       throw const PdfEditException('This image format is not supported.');
     }
@@ -993,7 +1075,7 @@ class PdfService {
     final int turns = counterTurns % 4;
     // copyRotate turns clockwise.
     if (turns != 0) image = img.copyRotate(image, angle: -90 * turns);
-    return image.numChannels == 4
+    return image.hasAlpha
         ? img.encodePng(image)
         : img.encodeJpg(image, quality: 90);
   }

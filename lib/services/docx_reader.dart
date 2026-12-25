@@ -5,6 +5,7 @@ import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
 import 'flow_document.dart';
+import 'zip_package.dart';
 
 /// Reads a Word (.docx) file into a [FlowDocument].
 ///
@@ -25,7 +26,7 @@ class DocxReader {
   static FlowDocument read(Uint8List bytes) {
     final Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes);
+      archive = ZipPackage.open(bytes);
     } catch (_) {
       throw const FormatException('This is not a Word document.');
     }
@@ -276,7 +277,12 @@ class _DocxReader {
   /// Relationship id to the part it names, for pictures.
   final Map<String, String> _relationships = {};
 
-  XmlElement? _section;
+  /// The setup of each section, in order. It is written where the section
+  /// ends: in its last paragraph, or for the last one at the end of the body.
+  List<XmlElement> _sections = const [];
+
+  /// How many sections have ended so far.
+  int _sectionsEnded = 0;
   _Written? _previous;
 
   _DocxReader(this.archive);
@@ -291,11 +297,28 @@ class _DocxReader {
     _readNumbering(_part('word/numbering.xml'));
     _readRelationships(_part('word/_rels/document.xml.rels'));
 
+    _sections = [
+      for (final XmlElement e in body.descendantElements)
+        // Not the ones that record what a tracked change replaced.
+        if (e.name.local == 'sectPr' &&
+            const {'pPr', 'body'}.contains(e.parentElement?.name.local))
+          e,
+    ];
+
     final List<FlowBlock> blocks = [];
     _blocks(body, blocks);
 
-    final XmlElement? size = _child(_section, 'pgSz');
-    final XmlElement? margins = _child(_section, 'pgMar');
+    // One paper for the whole document: the one it opens with, provided it
+    // is a size paper comes in.
+    final XmlElement? setup =
+        _sections.where((section) {
+          final XmlElement? size = _child(section, 'pgSz');
+          bool real(String side) => (_twips(_attr(size, side)) ?? 0) >= 144;
+          return real('w') && real('h');
+        }).firstOrNull ??
+        _sections.lastOrNull;
+    final XmlElement? size = _child(setup, 'pgSz');
+    final XmlElement? margins = _child(setup, 'pgMar');
     return FlowDocument(
       blocks,
       pageWidth: _twips(_attr(size, 'w')) ?? FlowDocument.a4Width,
@@ -312,12 +335,7 @@ class _DocxReader {
   // --- Parts -----------------------------------------------------------------
 
   Uint8List? _bytes(String name) {
-    final ArchiveFile? file = archive.findFile(name);
-    if (file == null || !file.isFile) return null;
-    if (file.size > DocxReader._maxPartBytes) {
-      throw const FormatException('This document is too large to convert.');
-    }
-    return file.content;
+    return ZipPackage.bytes(archive, name, limit: DocxReader._maxPartBytes);
   }
 
   XmlDocument? _part(String name) {
@@ -527,7 +545,8 @@ class _DocxReader {
 
   /// 1 → a, 26 → z, 27 → aa, the way Word repeats the letter.
   static String _letters(int value) {
-    if (value < 1) return value.toString();
+    // Past "zzzzz…" thirty long, nobody is counting in letters.
+    if (value < 1 || value > 780) return value.toString();
     final String letter = String.fromCharCode(0x61 + (value - 1) % 26);
     return letter * ((value - 1) ~/ 26 + 1);
   }
@@ -573,8 +592,6 @@ class _DocxReader {
         case 'AlternateContent':
           final XmlElement? chosen = _alternative(element);
           if (chosen != null) _blocks(chosen, out);
-        case 'sectPr':
-          _section = element;
       }
     }
   }
@@ -644,11 +661,13 @@ class _DocxReader {
         : null;
 
     // A section that ends here starts the next one on a new page, unless
-    // it is marked as continuing on the same one.
-    final XmlElement? section = _child(pPr, 'sectPr');
-    if (section != null) {
-      _section ??= section;
-      if (_attr(_child(section, 'type'), 'val') != 'continuous') {
+    // that next one is marked as continuing on the same.
+    if (_child(pPr, 'sectPr') != null) {
+      _sectionsEnded++;
+      final XmlElement? next = _sectionsEnded < _sections.length
+          ? _sections[_sectionsEnded]
+          : null;
+      if (_attr(_child(next, 'type'), 'val') != 'continuous') {
         out.add(const FlowPageBreak());
       }
     }
@@ -811,7 +830,12 @@ class _DocxReader {
   ) {
     final String? part = _relationships[relationship];
     if (part == null) return;
-    final Uint8List? bytes = _bytes(part);
+    final Uint8List? bytes;
+    try {
+      bytes = _bytes(part);
+    } on FormatException {
+      return; // The text is worth having without it.
+    }
     if (bytes == null || bytes.isEmpty) return;
     sink.trailing.add(
       FlowImage(
@@ -885,10 +909,12 @@ class _DocxReader {
                       FlowCell(
                         blocks,
                         span:
-                            int.tryParse(
-                              _attr(_child(tcPr, 'gridSpan'), 'val') ?? '',
-                            ) ??
-                            1,
+                            (int.tryParse(
+                                      _attr(_child(tcPr, 'gridSpan'), 'val') ??
+                                          '',
+                                    ) ??
+                                    1)
+                                .clamp(1, 63),
                         fill: _hexColor(_attr(_child(tcPr, 'shd'), 'fill')),
                       ),
                     );

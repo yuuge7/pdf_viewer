@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -140,6 +141,78 @@ void main() {
     expect(find.text('Rename'), findsOneWidget);
     expect(find.text('Compress PDF'), findsOneWidget);
     expect(find.text('Delete'), findsOneWidget);
+  });
+
+  testWidgets('X goes back to where editing began, even when undo went '
+      'further back and something new was drawn', (tester) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (call) async => dir.path,
+        );
+    // Enough of a renderer for the document to count as loaded, without which
+    // there is no page to draw on.
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('syncfusion_flutter_pdfviewer'),
+          (call) async => switch (call.method) {
+            'loadPdfFromFile' => '2',
+            'getPagesHeight' => Float64List.fromList([842, 842]),
+            'getPagesWidth' => Float64List.fromList([595, 595]),
+            _ => null,
+          },
+        );
+    List<File> copies() => [
+      for (final FileSystemEntity f in dir.listSync())
+        if (f is File && f.uri.pathSegments.last.startsWith('edited_')) f,
+    ];
+    await tester.pumpWidget(MaterialApp(home: PdfEditorScreen(document: ref)));
+    await settleReal(tester);
+
+    Future<void> tapText(String text) async {
+      await tester.ensureVisible(find.text(text));
+      await tester.tap(find.text(text));
+      await settleReal(tester, rounds: 5);
+    }
+
+    // A dot, applied by leaving the tool.
+    Future<void> dot(double y) async {
+      await tapText('Draw');
+      await tester.tapAt(Offset(400, y));
+      await settleReal(tester, rounds: 3);
+      await tapText('Draw');
+      await settleReal(tester);
+    }
+
+    await tapText('Annotate');
+    await dot(200);
+    expect(copies(), hasLength(1));
+    await tapText('Done');
+    await settleReal(tester);
+    expect(find.text('Done'), findsNothing);
+
+    await tapText('Annotate');
+    final String start = copies().single.path;
+    await tester.tap(find.byTooltip('Undo'));
+    await settleReal(tester);
+    await dot(260);
+    // The file editing began with is out of the history, but still there.
+    expect(copies(), hasLength(2));
+
+    await tester.tap(find.byTooltip('Close without saving'));
+    await settleReal(tester, rounds: 5);
+    await tapText('Discard');
+    await settleReal(tester);
+    expect(tester.takeException(), isNull);
+    expect(find.text('Done'), findsNothing);
+    // On screen is what was saved, so there is nothing to save.
+    expect(find.byTooltip('Save'), findsNothing);
+    expect(File(start).existsSync(), isTrue);
+
+    // Working copies end with the editor.
+    await tester.pumpWidget(const SizedBox());
+    await settleReal(tester, rounds: 5);
+    expect(copies(), isEmpty);
   });
 
   testWidgets('an unsaved import offers nothing that needs a real file', (

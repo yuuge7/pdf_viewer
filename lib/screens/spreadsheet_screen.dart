@@ -14,11 +14,11 @@ import '../services/sheet/xlsx_file.dart';
 import '../widgets/document_actions.dart';
 import '../widgets/sheet_grid.dart';
 
-/// One step that can be taken back: a sheet as it was, and where the
+/// One step that can be taken back: the workbook as it was, and where the
 /// selection was.
 class _Step {
   final int sheet;
-  final SheetSnapshot snapshot;
+  final List<SheetSnapshot> snapshot;
   final CellRange selection;
   final int row;
   final int col;
@@ -174,7 +174,7 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
   }
 
   void _remember() {
-    _undo.add(_Step(_sheet, _current.snapshot(), _selection, _row, _col));
+    _undo.add(_Step(_sheet, _book.snapshot(), _selection, _row, _col));
     if (_undo.length > _maxSteps) _undo.removeAt(0);
     _redo.clear();
   }
@@ -197,13 +197,24 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
     if (advance) {
       final CellRange? merge = _current.mergeAt(_row, _col);
       final int next = (merge?.bottom ?? _row) + 1;
-      setState(() {
-        _row = next;
-        _selection = CellRange(next, _col, next, _col);
-      });
-      _grid.currentState?.ensureVisible(next, _col);
+      if (next < CellRange.maxRows) {
+        setState(() => _goTo(next, _col));
+        _grid.currentState?.ensureVisible(_row, _col);
+      }
     }
     _showSelected();
+  }
+
+  /// Puts the selection on one cell, or on the merged block it is in: only
+  /// the first cell of a block shows what is typed into it.
+  void _goTo(int row, int col) {
+    final CellRange block = SheetMetrics.shown(
+      _current,
+      _current.mergeAt(row, col) ?? CellRange(row, col, row, col),
+    );
+    _selection = block;
+    _row = block.top;
+    _col = block.left;
   }
 
   void _cancelInput() {
@@ -212,12 +223,12 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
   }
 
   void _restore(List<_Step> from, List<_Step> to) {
+    // What is being typed is the latest change, so it is what goes first.
+    if (_hasPendingInput) _commit(advance: false);
     if (from.isEmpty) return;
     final _Step step = from.removeLast();
-    final Sheet sheet = _book.sheets[step.sheet];
-    to.add(_Step(step.sheet, sheet.snapshot(), _selection, _row, _col));
-    sheet.restore(step.snapshot);
-    _book.invalidate();
+    to.add(_Step(_sheet, _book.snapshot(), _selection, _row, _col));
+    _book.restore(step.snapshot);
     setState(() {
       _sheet = step.sheet;
       _selection = step.selection;
@@ -314,6 +325,15 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
         return;
       }
     }
+    final bool addsRow =
+        action == _Structure.rowAbove || action == _Structure.rowBelow;
+    final bool addsCol =
+        action == _Structure.colLeft || action == _Structure.colRight;
+    if ((addsRow && _current.usedRows >= CellRange.maxRows) ||
+        (addsCol && _current.usedCols >= CellRange.maxCols)) {
+      _message('There is no room: the last one on the sheet is in use.');
+      return;
+    }
     _remember();
     switch (action) {
       case _Structure.rowAbove:
@@ -331,9 +351,7 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
     }
     _changed();
     // The selection stays where it was on screen; what is under it moved.
-    setState(() {
-      _selection = CellRange(_row, _col, _row, _col);
-    });
+    setState(() => _goTo(_row, _col));
     _showSelected();
   }
 
@@ -371,22 +389,21 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
   // --- Find -------------------------------------------------------------------
 
   Future<void> _find() async {
-    final TextEditingController controller = TextEditingController(
-      text: _lastFind,
-    );
+    String typed = _lastFind;
     final String? query = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Find in sheet'),
-        content: TextField(
-          controller: controller,
+        content: TextFormField(
+          initialValue: typed,
           autofocus: true,
           decoration: const InputDecoration(
             border: OutlineInputBorder(),
             hintText: 'Text or number',
           ),
           textInputAction: TextInputAction.search,
-          onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
+          onChanged: (value) => typed = value,
+          onFieldSubmitted: (value) => Navigator.of(dialogContext).pop(value),
         ),
         actions: [
           TextButton(
@@ -394,7 +411,7 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(controller.text),
+            onPressed: () => Navigator.of(dialogContext).pop(typed),
             child: const Text('Find next'),
           ),
         ],
@@ -447,9 +464,13 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
     }
   }
 
+  /// A workbook with macros stays one: Excel will not open its contents
+  /// under the other name.
+  bool get _hasMacros => _name.toLowerCase().endsWith('.xlsm');
+
   String get _xlsxName {
     final String base = PdfTools.safeFileName(PdfTools.baseNameOf(_name));
-    return '$base.xlsx';
+    return _hasMacros ? '$base.xlsm' : '$base.xlsx';
   }
 
   Future<File> _writeTemp() async {
@@ -465,13 +486,15 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
   Future<bool> _save({bool copy = false}) async {
     if (_hasPendingInput) _commit(advance: false);
     setState(() => _busy = true);
+    // What is typed from here on is not in the file being written.
+    final int saving = _revision;
     try {
       final File temp = await _writeTemp();
       final DocumentRef? doc = _doc;
       if (!copy && doc != null && _savesInPlace) {
         await DocumentService.write(doc, temp);
         if (!mounted) return true;
-        setState(() => _dirty = false);
+        setState(() => _dirty = _revision != saving);
         _message('Saved to ${doc.name}');
         return true;
       }
@@ -482,7 +505,7 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
       final DocumentRef? saved = await DocumentService.saveCopy(
         _xlsxName,
         temp,
-        mimeType: XlsxFile.mimeType,
+        mimeType: _hasMacros ? XlsxFile.macroMimeType : XlsxFile.mimeType,
       );
       if (saved == null || !mounted) return false;
       await RecentDocuments.add(saved);
@@ -496,7 +519,7 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
         _doc = saved;
         _name = saved.name;
         _savesInPlace = saved.canWrite;
-        _dirty = false;
+        _dirty = _revision != saving;
       });
       _message('Saved as ${saved.name}');
       return true;
@@ -526,6 +549,7 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
   }
 
   Future<void> _onBack() async {
+    if (_busy) return; // Leaving now would cut the save short.
     if (_hasPendingInput) _commit(advance: false);
     if (!_dirty) {
       Navigator.of(context).pop();
@@ -681,6 +705,12 @@ class _SpreadsheetScreenState extends State<SpreadsheetScreen> {
             child: TextField(
               controller: _input,
               focusNode: _inputFocus,
+              readOnly: _busy,
+              // Over several lines, or a line break in a cell would be lost
+              // as soon as the cell was edited.
+              minLines: 1,
+              maxLines: 4,
+              keyboardType: TextInputType.text,
               autocorrect: false,
               enableSuggestions: false,
               textInputAction: TextInputAction.done,

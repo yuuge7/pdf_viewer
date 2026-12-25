@@ -96,6 +96,10 @@ class _ScanScreenState extends State<ScanScreen> {
   final Map<String, Uint8List> _previews = {};
   final Set<String> _rendering = {};
 
+  /// Renders that came to nothing, so they are not tried again on every
+  /// rebuild behind a spinner that never stops.
+  final Set<String> _failed = {};
+
   int _index = 0;
   bool _isBusy = false;
   bool _isPicking = false;
@@ -271,7 +275,7 @@ class _ScanScreenState extends State<ScanScreen> {
     final ScanPage? page = _current;
     if (page == null) return;
     setState(() {
-      _pages.removeAt(_index);
+      _pages.remove(page);
       if (_index >= _pages.length) _index = (_pages.length - 1).clamp(0, 9999);
     });
     // The capture is this session's own copy, so nothing else refers to it.
@@ -298,7 +302,7 @@ class _ScanScreenState extends State<ScanScreen> {
     final String key = page.renderKey;
     final Uint8List? cached = _previews[key];
     if (cached != null) return cached;
-    if (!_rendering.contains(key)) {
+    if (!_rendering.contains(key) && !_failed.contains(key)) {
       _rendering.add(key);
       unawaited(_renderPreview(page, key));
     }
@@ -311,7 +315,11 @@ class _ScanScreenState extends State<ScanScreen> {
       maxEdge: ScanService.previewEdge,
     );
     _rendering.remove(key);
-    if (!mounted || bytes == null) return;
+    if (!mounted) return;
+    if (bytes == null) {
+      setState(() => _failed.add(key));
+      return;
+    }
     setState(() {
       // Only the previews still reachable from a page are worth keeping; a
       // long session of filter changes would otherwise hold every render.
@@ -360,7 +368,12 @@ class _ScanScreenState extends State<ScanScreen> {
       if (!mounted) return;
       Navigator.of(context).pop(rendered);
     } finally {
-      if (mounted) setState(() => _isBusy = false);
+      if (mounted) {
+        setState(() {
+          _isBusy = false;
+          _status = null;
+        });
+      }
     }
   }
 
@@ -408,7 +421,11 @@ class _ScanScreenState extends State<ScanScreen> {
           final OcrOutcome outcome = await OcrService.makeSearchable(built);
           final Uint8List? searchable = outcome.bytes;
           if (searchable != null) {
-            await built.writeAsBytes(searchable, flush: true);
+            // Beside it first: a write that ran out of room half way would
+            // leave neither the scan nor the searchable one.
+            final File better = File('${built.path}.part');
+            await better.writeAsBytes(searchable, flush: true);
+            await better.rename(built.path);
           }
         } catch (_) {
           // A scan nobody can search is still the scan that was asked for.
@@ -539,6 +556,9 @@ class _ScanScreenState extends State<ScanScreen> {
   }
 
   Future<void> _confirmDiscard() async {
+    // The photos are being read; deleting them now would spoil the document
+    // being made of them.
+    if (_isBusy) return;
     if (_pages.isEmpty) {
       if (mounted) Navigator.of(context).pop();
       return;
@@ -690,7 +710,15 @@ class _ScanScreenState extends State<ScanScreen> {
         return Padding(
           padding: const EdgeInsets.all(16),
           child: preview == null
-              ? const Center(child: CircularProgressIndicator())
+              ? Center(
+                  child: _failed.contains(_pages[index].renderKey)
+                      ? const Text(
+                          'This picture could not be read.\n'
+                          'Delete it to go on with the others.',
+                          textAlign: TextAlign.center,
+                        )
+                      : const CircularProgressIndicator(),
+                )
               : InteractiveViewer(
                   maxScale: 4,
                   child: Center(

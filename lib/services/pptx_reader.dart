@@ -5,6 +5,7 @@ import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
 import 'flow_document.dart';
+import 'zip_package.dart';
 
 /// Reads a PowerPoint (.pptx) file into a [FlowDocument], one page a slide.
 ///
@@ -21,7 +22,7 @@ class PptxReader {
   static FlowDocument read(Uint8List bytes) {
     final Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes);
+      archive = ZipPackage.open(bytes);
     } catch (_) {
       throw const FormatException('This is not a PowerPoint presentation.');
     }
@@ -80,12 +81,10 @@ class PptxReader {
   }
 
   static XmlDocument? _part(Archive archive, String name) {
-    final ArchiveFile? file = archive.findFile(name);
-    if (file == null) return null;
+    final Uint8List? bytes = ZipPackage.bytes(archive, name);
+    if (bytes == null) return null;
     try {
-      return XmlDocument.parse(
-        utf8.decode(file.readBytes()!, allowMalformed: true),
-      );
+      return XmlDocument.parse(utf8.decode(bytes, allowMalformed: true));
     } catch (_) {
       return null;
     }
@@ -171,6 +170,13 @@ class _Slide {
           _table(e);
         case 'grpSp':
           _walk(e);
+        case 'AlternateContent':
+          // The same thing twice, new form first: the second is only for
+          // when there was nothing to read in the first.
+          final int before = _titles.length + _body.length;
+          for (final XmlElement form in e.childElements) {
+            if (_titles.length + _body.length == before) _walk(form);
+          }
       }
     }
   }
@@ -283,9 +289,12 @@ class _Slide {
     }
     final String? id = blip == null ? null : PptxReader._relId(blip, 'embed');
     final String? path = id == null ? null : media[id];
-    final Uint8List? bytes = path == null
-        ? null
-        : archive.findFile(path)?.readBytes();
+    final Uint8List? bytes;
+    try {
+      bytes = path == null ? null : ZipPackage.bytes(archive, path);
+    } on FormatException {
+      return; // The rest of the slide is worth having without it.
+    }
     if (bytes == null) return;
     double width = 0, height = 0;
     for (final XmlElement e in picture.descendantElements) {
@@ -316,19 +325,23 @@ class _Slide {
       final List<FlowCell> cells = [];
       for (final XmlElement tc in tr.childElements) {
         if (tc.name.local != 'tc') continue;
-        // The cells a merge swallowed are still listed; skip them.
-        if (tc.getAttribute('hMerge') == '1' || tc.getAttribute('vMerge') == '1') {
-          continue;
-        }
+        bool merged(String how) =>
+            const {'1', 'true'}.contains(tc.getAttribute(how));
+        // The cells a merge swallowed are still listed. Those beside it are
+        // counted in its span; one below it keeps its place, empty, or the
+        // rest of the row would move over into its column.
+        if (merged('hMerge')) continue;
         final List<FlowBlock> blocks = [];
-        final XmlElement? body = _kid(tc, 'txBody');
+        final XmlElement? body = merged('vMerge') ? null : _kid(tc, 'txBody');
         for (final XmlElement p
             in body == null ? const <XmlElement>[] : body.childElements) {
           if (p.name.local != 'p') continue;
           final List<FlowRun> runs = [
             for (final XmlElement r in p.childElements)
-              if (r.name.local == 'r')
-                _run(_kid(r, 't')?.innerText ?? '', _kid(r, 'rPr'), 11, false),
+              if (r.name.local == 'r' || r.name.local == 'fld')
+                _run(_kid(r, 't')?.innerText ?? '', _kid(r, 'rPr'), 11, false)
+              else if (r.name.local == 'br')
+                const FlowRun('\n'),
           ];
           blocks.add(FlowParagraph(runs.isEmpty ? const [FlowRun('')] : runs));
         }

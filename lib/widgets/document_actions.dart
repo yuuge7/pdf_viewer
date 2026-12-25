@@ -27,6 +27,14 @@ class DocumentActions {
       ..showSnackBar(SnackBar(content: Text(message), action: action));
   }
 
+  /// The extension of [name], dot included and as written, when it is one of
+  /// the kinds of file this app keeps. A workbook has to go on being called
+  /// one: under `.pdf` nothing would open it.
+  static String? _extensionOf(String name) => RegExp(
+    r'\.(?:pdf|xlsx|xlsm)$',
+    caseSensitive: false,
+  ).stringMatch(name);
+
   /// Asks for a new name and renames the document itself. Returns the updated
   /// reference, or null if cancelled or refused.
   static Future<DocumentRef?> rename(
@@ -44,15 +52,16 @@ class DocumentActions {
       return null;
     }
 
-    final String extension = ref.name.toLowerCase().endsWith('.pdf')
-        ? ref.name.substring(ref.name.length - 4)
-        : '';
+    final String extension = _extensionOf(ref.name) ?? '.pdf';
     final String? base = await showDialog<String>(
       context: context,
-      builder: (_) => _RenameDialog(initial: PdfTools.baseNameOf(ref.name)),
+      builder: (_) => _RenameDialog(
+        initial: PdfTools.baseNameOf(ref.name),
+        extension: extension,
+      ),
     );
     if (base == null || !context.mounted) return null;
-    final String newName = '$base${extension.isEmpty ? '.pdf' : extension}';
+    final String newName = '$base$extension';
     if (newName == ref.name) return null;
 
     try {
@@ -150,6 +159,8 @@ class DocumentActions {
       await DocumentService.printFile(staged, PdfTools.baseNameOf(name));
     } on PlatformException catch (e) {
       if (context.mounted) showMessage(context, e.message ?? 'Could not print.');
+    } catch (e) {
+      if (context.mounted) showMessage(context, 'Could not print: $e');
     }
   }
 
@@ -196,7 +207,7 @@ class DocumentActions {
   static Future<File> stage(File file, String name) async {
     final Directory outbox = await PdfTools.newOutbox();
     final String safe = PdfTools.safeFileName(name);
-    final String withExtension = safe.toLowerCase().endsWith('.pdf')
+    final String withExtension = _extensionOf(safe) != null
         ? safe
         : '$safe.pdf';
     return file.copy('${outbox.path}/$withExtension');
@@ -205,7 +216,8 @@ class DocumentActions {
 
 class _RenameDialog extends StatefulWidget {
   final String initial;
-  const _RenameDialog({required this.initial});
+  final String extension;
+  const _RenameDialog({required this.initial, required this.extension});
 
   @override
   State<_RenameDialog> createState() => _RenameDialogState();
@@ -244,7 +256,7 @@ class _RenameDialogState extends State<_RenameDialog> {
         controller: _controller,
         autofocus: true,
         decoration: InputDecoration(
-          suffixText: '.pdf',
+          suffixText: widget.extension,
           errorText: _error,
           border: const OutlineInputBorder(),
         ),
