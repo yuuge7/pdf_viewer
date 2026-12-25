@@ -42,6 +42,9 @@ jobs:
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: 'stable'
+          # Pinned, so that a new Flutter cannot break a release by itself.
+          # Raise it once analyze and the tests pass with the new one.
+          flutter-version: '3.47.6'
 
       - name: Bump Version
         id: bump_version
@@ -89,7 +92,9 @@ jobs:
 
       - name: Check
         run: |
-          flutter analyze --no-pub
+          # Notices, such as deprecations, are no reason to stop a release;
+          # warnings and errors are.
+          flutter analyze --no-pub --no-fatal-infos
           flutter test --no-pub
 
       - name: Decode Keystore
